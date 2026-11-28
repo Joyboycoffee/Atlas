@@ -181,6 +181,8 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
         if let Ok(listener) = TcpListener::bind(&addr) {
             for stream in listener.incoming().flatten() {
                 let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_millis(350)));
+                let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf);
                 let mic = shared.mic_name.lock().unwrap().clone();
@@ -398,7 +400,10 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        log_line(base, "Mic stream disconnected, reopening...");
+                        break;
+                    }
                 }
             }
 
@@ -413,7 +418,14 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     .take(30)
                     .map(|(_, r)| *r)
                     .fold(0.0f32, f32::max);
-                if max_rms < agc.baseline_raw_rms * 1.9 {
+                if max_rms < (agc.baseline_raw_rms * 1.25).max(0.0008) {
+                    log_line(
+                        base,
+                        &format!(
+                            "Wake '{}' skipped (too quiet: max_rms={:.5}, baseline={:.5})",
+                            hit.tag, max_rms, agc.baseline_raw_rms
+                        ),
+                    );
                     spotter.reset();
                     continue;
                 }
@@ -531,6 +543,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
         }
     }
+    log_line(base, "Jarvis voice worker exited.");
 }
 
 fn load_jarvis_tray_icon(hinst: HANDLE) -> HICON {
@@ -683,6 +696,7 @@ unsafe extern "system" fn wnd_proc(
                         let _ = Command::new("notepad.exe").arg(logp).spawn();
                     }
                     ID_EXIT => {
+                        log_line(&st.base_dir, "Jarvis exit clicked from tray menu.");
                         st.stop.store(true, Ordering::SeqCst);
                         DestroyWindow(hwnd);
                     }
@@ -722,6 +736,10 @@ fn main() {
     }
 
     let base_dir = resolve_base_dir();
+    let panic_base = base_dir.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        log_line(&panic_base, &format!("PANIC: {}", info));
+    }));
     let env = load_env(&base_dir.join(".env"));
     let ha_url = env
         .get("HA_URL")
@@ -803,6 +821,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
+        log_line(&shared.base_dir, "Jarvis UI loop exited.");
         nid.uFlags = 0;
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyIcon(icon);
@@ -904,7 +923,8 @@ mod tests {
             for s in &speech {
                 sig.push(s * 0.008);
             }
-            for idx in 0..24000 {
+            // 200ms trailing silence proves partial wake detection triggers without long pauses
+            for idx in 0..3200 {
                 sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
             }
 
@@ -956,6 +976,28 @@ mod tests {
                 .expect("winmm waveOut rapid playback should never hang");
         }
         assert_eq!(audio::format_for_speech("What\u{2019}s next, Gourav?"), "What's next, Gawruv?");
+    }
+
+    #[test]
+    fn test_live_mic_open_and_stream() {
+        let mic = open_wasapi_16k().expect("open_wasapi_16k live mic failed");
+        println!("Live mic opened: {}", mic.device_name);
+        let mut chunks = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < deadline && chunks < 6 {
+            if let Ok(c) = mic.rx.recv_timeout(Duration::from_millis(300)) {
+                if !c.is_empty() {
+                    chunks += 1;
+                }
+            }
+        }
+        println!("Live mic chunks received in <=1.6s: {}", chunks);
+        assert!(
+            chunks >= 5,
+            "Expected >=5 live mic chunks from [{}], got {}",
+            mic.device_name,
+            chunks
+        );
     }
 
     #[test]

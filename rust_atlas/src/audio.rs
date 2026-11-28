@@ -283,8 +283,8 @@ impl SoftMicAgc {
         let raw_rms = (sum_sq / raw_clean.len() as f32).sqrt();
 
         // Track ambient baseline ONLY on quiet background chunks
-        if raw_rms < (self.baseline_raw_rms * 2.1).max(0.0018) {
-            self.baseline_raw_rms = (0.97 * self.baseline_raw_rms + 0.03 * raw_rms).clamp(0.0002, 0.015);
+        if raw_rms < (self.baseline_raw_rms * 1.8).max(0.0022) {
+            self.baseline_raw_rms = (0.985 * self.baseline_raw_rms + 0.015 * raw_rms).clamp(0.0002, 0.0045);
         }
 
         if chunk_peak > self.peak_env {
@@ -459,7 +459,7 @@ pub fn record_command_raw_opts(
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
     let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 12);
     let silence_limit = 14usize; // 14 * 80ms = 1.12s trailing silence allows brief mid-sentence pauses
-    let speech_thresh = (agc.baseline_raw_rms * 2.3).max(0.0012);
+    let speech_thresh = (agc.baseline_raw_rms * 1.65).max(0.0010);
 
     while Instant::now() < hard_deadline {
         if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {

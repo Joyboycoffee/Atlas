@@ -810,30 +810,34 @@ pub fn get_telemetry_snapshot(jarvis_running: bool, mic_name: &str, last_backend
         cache.prev_user = user;
     }
 
-    // Refresh GPU stats at most every 8 seconds (zero spawn overhead on bursts)
+    // Refresh GPU stats asynchronously every 8 seconds so HTTP /status never stalls
     let need_gpu = cache
         .last_gpu_fetch
         .map_or(true, |t| t.elapsed() >= Duration::from_secs(8));
     if need_gpu {
         cache.last_gpu_fetch = Some(Instant::now());
-        if let Ok(out) = Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=power.draw,temperature.gpu,utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let parts: Vec<&str> = s.trim().split(',').map(|x| x.trim()).collect();
-                if parts.len() >= 3 {
-                    cache.gpu_power_w = parts[0].parse().unwrap_or(cache.gpu_power_w);
-                    cache.gpu_temp_c = parts[1].parse().unwrap_or(cache.gpu_temp_c);
-                    cache.gpu_usage = parts[2].parse().unwrap_or(cache.gpu_usage);
+        std::thread::spawn(|| {
+            if let Ok(out) = Command::new("nvidia-smi")
+                .args([
+                    "--query-gpu=power.draw,temperature.gpu,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let parts: Vec<&str> = s.trim().split(',').map(|x| x.trim()).collect();
+                    if parts.len() >= 3 {
+                        if let Ok(mut c) = telemetry_lock().lock() {
+                            c.gpu_power_w = parts[0].parse().unwrap_or(c.gpu_power_w);
+                            c.gpu_temp_c = parts[1].parse().unwrap_or(c.gpu_temp_c);
+                            c.gpu_usage = parts[2].parse().unwrap_or(c.gpu_usage);
+                        }
+                    }
                 }
             }
-        }
+        });
     }
 
     let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };

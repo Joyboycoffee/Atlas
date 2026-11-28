@@ -1,4 +1,4 @@
-//! FFI bindings to libvosk.dll for low-CPU offline "Jarvis" / "Hey Jarvis" wake-word spotting.
+//! FFI bindings to libvosk.dll for fast offline "Jarvis" / "Hey Jarvis" wake-word spotting.
 
 use libloading::Library;
 use std::ffi::{CStr, CString};
@@ -29,6 +29,7 @@ type FnRecSetWords = unsafe extern "C" fn(*mut VoskRecognizer, c_int);
 type FnRecFree = unsafe extern "C" fn(*mut VoskRecognizer);
 type FnAcceptWaveformS = unsafe extern "C" fn(*mut VoskRecognizer, *const i16, c_int) -> c_int;
 type FnResult = unsafe extern "C" fn(*mut VoskRecognizer) -> *const c_char;
+type FnPartialResult = unsafe extern "C" fn(*mut VoskRecognizer) -> *const c_char;
 type FnReset = unsafe extern "C" fn(*mut VoskRecognizer);
 
 pub struct VoskWakeSpotter {
@@ -40,7 +41,9 @@ pub struct VoskWakeSpotter {
     fn_rec_free: FnRecFree,
     fn_accept_s: FnAcceptWaveformS,
     fn_result: FnResult,
+    fn_partial: FnPartialResult,
     fn_reset: FnReset,
+    partial_streak: u8,
 }
 
 unsafe impl Send for VoskWakeSpotter {}
@@ -68,6 +71,7 @@ impl VoskWakeSpotter {
         let fn_rec_free: FnRecFree = unsafe { *lib.get::<FnRecFree>(b"vosk_recognizer_free\0").map_err(|e| e.to_string())? };
         let fn_accept_s: FnAcceptWaveformS = unsafe { *lib.get::<FnAcceptWaveformS>(b"vosk_recognizer_accept_waveform_s\0").map_err(|e| e.to_string())? };
         let fn_result: FnResult = unsafe { *lib.get::<FnResult>(b"vosk_recognizer_result\0").map_err(|e| e.to_string())? };
+        let fn_partial: FnPartialResult = unsafe { *lib.get::<FnPartialResult>(b"vosk_recognizer_partial_result\0").map_err(|e| e.to_string())? };
         let fn_reset: FnReset = unsafe { *lib.get::<FnReset>(b"vosk_recognizer_reset\0").map_err(|e| e.to_string())? };
 
         unsafe { fn_set_log(-1) };
@@ -77,8 +81,7 @@ impl VoskWakeSpotter {
             return Err(format!("vosk_model_new failed for {}", model_dir.display()));
         }
 
-        // Strict grammar: supports "jarvis" and "hey jarvis" with rich common phonetic
-        // distractors + [unk] so "hey", "service", "nervous", "java", or speakers won't false-trigger.
+        // Strict grammar: supports "jarvis" and "hey jarvis" with rich phonetic distractor traps + [unk]
         let grm = CString::new(
             r#"["jarvis", "hey jarvis", "hey", "hello", "alright", "service", "nervous", "java", "charles", "travis", "always", "office", "harvest", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "[unk]"]"#,
         )
@@ -99,7 +102,9 @@ impl VoskWakeSpotter {
             fn_rec_free,
             fn_accept_s,
             fn_result,
+            fn_partial,
             fn_reset,
+            partial_streak: 0,
         })
     }
 
@@ -114,28 +119,53 @@ impl VoskWakeSpotter {
     pub fn process_i16_chunk(&mut self, pcm: &[i16]) -> Option<WakeHit> {
         unsafe {
             let done = (self.fn_accept_s)(self.rec, pcm.as_ptr(), pcm.len() as c_int);
-            if done == 0 {
+            let json_ptr = if done != 0 {
+                (self.fn_result)(self.rec)
+            } else {
+                (self.fn_partial)(self.rec)
+            };
+            if json_ptr.is_null() {
                 return None;
             }
-            let json_ptr = (self.fn_result)(self.rec);
-            if !json_ptr.is_null() {
-                let s = CStr::from_ptr(json_ptr).to_string_lossy();
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-                    if let Some(arr) = v["result"].as_array() {
-                        for (idx, w) in arr.iter().enumerate() {
-                            let word = w["word"].as_str().unwrap_or("");
-                            let conf = w["conf"].as_f64().unwrap_or(0.0);
-                            if word == "jarvis" && conf >= 0.78 {
-                                let is_hey = idx > 0 && arr[idx - 1]["word"].as_str() == Some("hey");
-                                let has_trailing = arr.len() > idx + 1;
-                                (self.fn_reset)(self.rec);
-                                return Some(WakeHit {
-                                    tag: if is_hey { "HeyJarvis" } else { "Jarvis" }.to_string(),
-                                    has_trailing_speech: has_trailing,
-                                });
-                            }
+            let s = CStr::from_ptr(json_ptr).to_string_lossy();
+            let v: serde_json::Value = match serde_json::from_str(&s) {
+                Ok(val) => val,
+                Err(_) => return None,
+            };
+
+            if done != 0 {
+                self.partial_streak = 0;
+                if let Some(arr) = v["result"].as_array() {
+                    for (idx, w) in arr.iter().enumerate() {
+                        let word = w["word"].as_str().unwrap_or("");
+                        let conf = w["conf"].as_f64().unwrap_or(0.0);
+                        if word == "jarvis" && conf >= 0.70 {
+                            let is_hey = idx > 0 && arr[idx - 1]["word"].as_str() == Some("hey");
+                            let has_trailing = arr.len() > idx + 1;
+                            (self.fn_reset)(self.rec);
+                            return Some(WakeHit {
+                                tag: if is_hey { "HeyJarvis" } else { "Jarvis" }.to_string(),
+                                has_trailing_speech: has_trailing,
+                            });
                         }
                     }
+                }
+            } else if let Some(pt) = v["partial"].as_str() {
+                let words: Vec<&str> = pt.split_whitespace().collect();
+                if let Some(j_idx) = words.iter().position(|&w| w == "jarvis") {
+                    self.partial_streak = self.partial_streak.saturating_add(1);
+                    if self.partial_streak >= 2 {
+                        let is_hey = j_idx > 0 && words[j_idx - 1] == "hey";
+                        let has_trailing = words.len() > j_idx + 1;
+                        self.partial_streak = 0;
+                        (self.fn_reset)(self.rec);
+                        return Some(WakeHit {
+                            tag: if is_hey { "HeyJarvis" } else { "Jarvis" }.to_string(),
+                            has_trailing_speech: has_trailing,
+                        });
+                    }
+                } else {
+                    self.partial_streak = 0;
                 }
             }
         }
@@ -143,6 +173,7 @@ impl VoskWakeSpotter {
     }
 
     pub fn reset(&mut self) {
+        self.partial_streak = 0;
         unsafe { (self.fn_reset)(self.rec) };
     }
 }
