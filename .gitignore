@@ -1,0 +1,20 @@
+# Secrets & Local Runtime Config
+.env
+*.log
+
+# Compiled Binaries & Build Artifacts
+rust_atlas/target/
+*.exe
+*.dll
+*.pdb
+
+# Downloaded Models & Local Engines (run setup or fetch separately)
+models/
+piper/
+llama/
+native/
+*.gguf
+*.onnx
+*.tar.bz2
+*.zip
+atlas_keywords.txt
