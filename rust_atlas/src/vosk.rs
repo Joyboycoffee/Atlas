@@ -1,4 +1,4 @@
-//! FFI bindings to libvosk.dll for low-CPU offline "Arise Atlas" wake-word spotting.
+//! FFI bindings to libvosk.dll for low-CPU offline "Jarvis" / "Hey Jarvis" wake-word spotting.
 
 use libloading::Library;
 use std::ffi::{CStr, CString};
@@ -77,10 +77,10 @@ impl VoskWakeSpotter {
             return Err(format!("vosk_model_new failed for {}", model_dir.display()));
         }
 
-        // Strict grammar: requires "arise atlas" sequentially; rich common distractor words + [unk]
-        // prevent false triggers on "hey", bare "atlas", room chatter, or YouTube audio.
+        // Strict grammar: supports "jarvis" and "hey jarvis" with rich common phonetic
+        // distractors + [unk] so "hey", "service", "nervous", "java", or speakers won't false-trigger.
         let grm = CString::new(
-            r#"["arise atlas", "arise", "atlas", "hey", "hey atlas", "hello", "alright", "at last", "atlanta", "alice", "guys", "eyes", "ice", "nice", "yes", "yeah", "okay", "that is", "come to", "playing", "music", "[unk]"]"#,
+            r#"["jarvis", "hey jarvis", "hey", "hello", "alright", "service", "nervous", "java", "charles", "travis", "always", "office", "harvest", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "[unk]"]"#,
         )
         .unwrap();
         let rec = unsafe { fn_rec_new_grm(model, 16000.0, grm.as_ptr()) };
@@ -122,16 +122,15 @@ impl VoskWakeSpotter {
                 let s = CStr::from_ptr(json_ptr).to_string_lossy();
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
                     if let Some(arr) = v["result"].as_array() {
-                        for idx in 0..arr.len().saturating_sub(1) {
-                            let w0 = arr[idx]["word"].as_str().unwrap_or("");
-                            let w1 = arr[idx + 1]["word"].as_str().unwrap_or("");
-                            let c0 = arr[idx]["conf"].as_f64().unwrap_or(0.0);
-                            let c1 = arr[idx + 1]["conf"].as_f64().unwrap_or(0.0);
-                            if w0 == "arise" && w1 == "atlas" && c0 >= 0.72 && c1 >= 0.72 {
-                                let has_trailing = arr.len() > idx + 2;
+                        for (idx, w) in arr.iter().enumerate() {
+                            let word = w["word"].as_str().unwrap_or("");
+                            let conf = w["conf"].as_f64().unwrap_or(0.0);
+                            if word == "jarvis" && conf >= 0.78 {
+                                let is_hey = idx > 0 && arr[idx - 1]["word"].as_str() == Some("hey");
+                                let has_trailing = arr.len() > idx + 1;
                                 (self.fn_reset)(self.rec);
                                 return Some(WakeHit {
-                                    tag: "AriseAtlas".to_string(),
+                                    tag: if is_hey { "HeyJarvis" } else { "Jarvis" }.to_string(),
                                     has_trailing_speech: has_trailing,
                                 });
                             }

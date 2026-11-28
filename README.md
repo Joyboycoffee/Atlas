@@ -1,10 +1,10 @@
-# Atlas
+# Jarvis
 
-Native Windows Rust voice assistant (`atlas.exe`) integrated with Home Assistant, Groq ultra-fast cloud AI (`whisper-large-v3-turbo` + `qwen/qwen3.8-27b` with automatic model fallback), offline neural male speech synthesis (`Piper` `en_US-ryan-medium`), and low-CPU offline `"Arise Atlas"` wake-word spotting (`Vosk`).
+Native Windows Rust voice assistant (`jarvis.exe`) integrated with Home Assistant, Groq ultra-fast cloud AI (`whisper-large-v3-turbo` + `qwen/qwen3.8-27b` with automatic model fallback), offline neural male speech synthesis (`Piper` `en_US-ryan-medium`), and low-CPU offline `"Jarvis"` / `"Hey Jarvis"` wake-word spotting (`Vosk`).
 
 ## Features
-- **Zero Linux / Zero Docker / Zero Heavy Local GPU Models:** Runs natively as a ~2.5 MB Win32 tray binary (~100 MB idle RAM, `< 0.3%` idle CPU) with no local VRAM load.
-- **Zero-False-Trigger `"Arise Atlas"` Wake Word:** Uses `libvosk` strict two-word sequence + word confidence gating paired with common distractor traps (`["arise atlas", "arise", "atlas", "hey", ... , "[unk]"]`), adaptive WASAPI AGC, and a rolling pre-buffer to capture one-breath commands seamlessly.
+- **Zero Linux / Zero Docker / Zero Heavy Local GPU Models:** Runs natively as a ~2.5 MB Win32 tray binary (~105 MB idle RAM, `< 0.3%` idle CPU) with a transparent Arc Reactor tray icon.
+- **Zero-False-Trigger `"Jarvis"` / `"Hey Jarvis"` Wake Word:** Uses `libvosk` strict confidence gating paired with phonetic distractor traps (`["jarvis", "hey jarvis", "hey", "service", "nervous", "java", ... , "[unk]"]`), adaptive WASAPI AGC, and a rolling pre-buffer to capture one-breath commands seamlessly.
 - **Native WASAPI Audio:** Captures from USB microphone at 48 kHz (3:1 decimation to 16 kHz) and plays chimes/speech cleanly via Windows WASAPI, including tuned phonetic pronunciation (`Gourav` -> `Gawruv`).
 - **Full Safe Windows PC Control (`pc_control`):**
   - Open installed Steam / Riot / HoYoPlay / Start Menu games & apps dynamically (explicitly prevents closing games)
@@ -16,11 +16,11 @@ Native Windows Rust voice assistant (`atlas.exe`) integrated with Home Assistant
 ## Setup
 1. Copy `.env.example` to `.env` and fill in `HA_URL`, `HA_TOKEN`, and `GROQ_API_KEY`.
 2. Download runtime dependencies into this directory:
-   - `vosk-model-small-en-in-0.4` into `models/vosk-model-small-en-in-0.4` (plus `libvosk.dll` + MinGW runtime DLLs beside `atlas.exe`).
+   - `vosk-model-small-en-in-0.4` into `models/vosk-model-small-en-in-0.4` (plus `libvosk.dll` + MinGW runtime DLLs beside `jarvis.exe`).
    - `piper.exe` into `piper/piper/` and `en_US-ryan-medium.onnx` (+ `.json`) into `models/piper-ryan/`.
 3. Build:
    ```powershell
    cd rust_atlas
    cargo build --release
-   copy target\release\atlas.exe ..\atlas.exe
+   copy target\release\jarvis.exe ..\jarvis.exe
    ```

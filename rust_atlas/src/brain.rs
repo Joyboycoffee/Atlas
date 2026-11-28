@@ -1,4 +1,4 @@
-//! Pure Groq ultra-fast STT + smart conversational brain with HA and full PC control.
+//! Pure Groq ultra-fast STT + smart conversational brain for Jarvis with HA and PC control.
 
 use crate::ha::HaClient;
 use crate::pc::execute_pc_action;
@@ -9,7 +9,7 @@ pub fn groq_stt(groq_key: &str, wav_bytes: &[u8]) -> Result<String, String> {
     if groq_key.is_empty() {
         return Err("Missing GROQ_API_KEY".into());
     }
-    let boundary = "----AtlasWavBoundary987654";
+    let boundary = "----JarvisWavBoundary987654";
     let mut body = Vec::with_capacity(wav_bytes.len() + 512);
     let append_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
         buf.extend_from_slice(
@@ -48,20 +48,21 @@ pub fn groq_stt(groq_key: &str, wav_bytes: &[u8]) -> Result<String, String> {
 pub fn strip_wake_prefix(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let prefixes = [
-        "arise, atlas,",
-        "arise, atlas.",
-        "arise, atlas ",
-        "arise atlas,",
-        "arise atlas.",
-        "arise atlas:",
-        "arise atlas ",
-        "hey atlas,",
-        "hey atlas.",
-        "hey atlas ",
-        "atlas,",
-        "atlas.",
-        "atlas:",
-        "atlas ",
+        "hey, jarvis,",
+        "hey, jarvis.",
+        "hey, jarvis ",
+        "hey jarvis,",
+        "hey jarvis.",
+        "hey jarvis:",
+        "hey jarvis!",
+        "hey jarvis ",
+        "hi jarvis,",
+        "hi jarvis ",
+        "jarvis,",
+        "jarvis.",
+        "jarvis:",
+        "jarvis!",
+        "jarvis ",
     ];
     for p in prefixes {
         if lower.starts_with(p) {
@@ -74,7 +75,7 @@ pub fn strip_wake_prefix(text: &str) -> String {
     text.to_string()
 }
 
-pub struct AtlasBrain {
+pub struct JarvisBrain {
     pub groq_key: String,
     pub ha: HaClient,
     history: Vec<Value>,
@@ -83,7 +84,7 @@ pub struct AtlasBrain {
     pub last_backend: String,
 }
 
-impl AtlasBrain {
+impl JarvisBrain {
     pub fn new(groq_key: String, ha: HaClient) -> Self {
         Self {
             groq_key,
@@ -229,7 +230,7 @@ impl AtlasBrain {
         };
 
         let sys_prompt = format!(
-            "You are Atlas, Gourav's sharp, witty, ultra-fast male AI assistant on his Windows PC (wake phrase: 'Arise Atlas'). \
+            "You are Jarvis, Gourav's sharp, witty, ultra-fast male AI assistant on his Windows PC (wake words: 'Jarvis' or 'Hey Jarvis'). \
             About Gourav: he lives in Shimla, Himachal Pradesh; his sister's name is Parut; he uses an RTX 3070 PC, an HP laptop Home Assistant server, and an NFC Command Deck. \
             Current local date and time (IST) is {}.{}\n\
             STRICT RULES:\n\

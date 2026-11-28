@@ -1,4 +1,4 @@
-//! Safe native Windows PC control actions for Atlas: games/apps, sound devices,
+//! Safe native Windows PC control actions for Jarvis: games/apps, sound devices,
 //! Bluetooth, Wi-Fi, HID peripherals, window/UI transparency, power, and full stats.
 
 use serde_json::{json, Value};
@@ -367,7 +367,7 @@ const CORE_AUDIO_PS_HEADER: &str = r#"
 Add-Type -Language CSharp -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public static class AtlasAudio {
+public static class JarvisAudio {
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator {}
     [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IMMDeviceEnumerator {
@@ -457,9 +457,9 @@ public static class AtlasAudio {
 fn audio_status() -> Value {
     let script = format!(
         r#"{}
-$defId = [AtlasAudio]::GetDefaultId().ToLower()
-$vol = [AtlasAudio]::GetVolumePct()
-$muted = [AtlasAudio]::GetMute()
+$defId = [JarvisAudio]::GetDefaultId().ToLower()
+$vol = [JarvisAudio]::GetVolumePct()
+$muted = [JarvisAudio]::GetMute()
 $devs = Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue | ForEach-Object {{
     $mmId = ($_.InstanceId -replace '^SWD\\MMDEVAPI\\','').ToLower()
     [PSCustomObject]@{{
@@ -499,7 +499,7 @@ if (-not $eps) {{
 }} else {{
     $chosen = $eps | Select-Object -First 1
     $mmId = $chosen.InstanceId -replace '^SWD\\MMDEVAPI\\',''
-    [AtlasAudio]::SetDefault($mmId)
+    [JarvisAudio]::SetDefault($mmId)
     @{{ ok = $true; switched_to = $chosen.FriendlyName; id = $mmId }} | ConvertTo-Json -Compress
 }}
 "#,
@@ -516,9 +516,9 @@ fn set_volume_pct(pct: i32) -> Value {
     let clamped = pct.clamp(0, 100);
     let script = format!(
         r#"{}
-[AtlasAudio]::SetVolumePct({})
-[AtlasAudio]::SetMute($false)
-@{{ ok = $true; volume_pct = [AtlasAudio]::GetVolumePct(); muted = [AtlasAudio]::GetMute() }} | ConvertTo-Json -Compress
+[JarvisAudio]::SetVolumePct({})
+[JarvisAudio]::SetMute($false)
+@{{ ok = $true; volume_pct = [JarvisAudio]::GetVolumePct(); muted = [JarvisAudio]::GetMute() }} | ConvertTo-Json -Compress
 "#,
         CORE_AUDIO_PS_HEADER, clamped
     );
@@ -768,7 +768,7 @@ fn set_system_transparency(enable: bool) -> Value {
     json!({"ok": rc == 0, "system_transparency": enable})
 }
 
-pub fn get_telemetry_snapshot(atlas_running: bool, mic_name: &str, last_backend: &str) -> Value {
+pub fn get_telemetry_snapshot(jarvis_running: bool, mic_name: &str, last_backend: &str) -> Value {
     let mut cache = telemetry_lock().lock().unwrap();
 
     // Update CPU delta via Win32 GetSystemTimes
@@ -838,8 +838,8 @@ pub fn get_telemetry_snapshot(atlas_running: bool, mic_name: &str, last_backend:
     json!({
         "ok": true,
         "online": true,
-        "assistant": "Atlas",
-        "wake_word": "Arise Atlas",
+        "assistant": "Jarvis",
+        "wake_word": "Jarvis / Hey Jarvis",
         "engine": "rust-vosk",
         "host": "Gourav-PC",
         "cpu_usage": cache.last_cpu_pct,
@@ -850,7 +850,8 @@ pub fn get_telemetry_snapshot(atlas_running: bool, mic_name: &str, last_backend:
         "gpu_power_w": (cache.gpu_power_w * 10.0).round() / 10.0,
         "gpu_temp_c": (cache.gpu_temp_c * 10.0).round() / 10.0,
         "gpu_usage": cache.gpu_usage,
-        "atlas_voice": atlas_running,
+        "jarvis_voice": jarvis_running,
+        "atlas_voice": jarvis_running,
         "last_backend": last_backend,
         "mic": mic_name,
         "uptime": uptime,
@@ -1111,14 +1112,14 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
         }
         "shutdown" => {
             let _ = Command::new("shutdown.exe")
-                .args(["/s", "/t", "30", "/c", "Atlas scheduled PC shutdown in 30 seconds."])
+                .args(["/s", "/t", "30", "/c", "Jarvis scheduled PC shutdown in 30 seconds."])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             json!({"ok": true, "action": "shutdown", "delay_seconds": 30})
         }
         "restart" => {
             let _ = Command::new("shutdown.exe")
-                .args(["/r", "/t", "30", "/c", "Atlas scheduled PC restart in 30 seconds."])
+                .args(["/r", "/t", "30", "/c", "Jarvis scheduled PC restart in 30 seconds."])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             json!({"ok": true, "action": "restart", "delay_seconds": 30})

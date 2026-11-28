@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
-//! Atlas — Ultra-light native Windows Rust voice assistant with "Arise Atlas" wake word,
-//! PC telemetry server (:9877), Home Assistant bridge, and safe Windows PC control.
+//! Jarvis — Ultra-light native Windows Rust voice assistant with "Jarvis" / "Hey Jarvis"
+//! wake words, PC telemetry server (:9877), Home Assistant bridge, and safe Windows PC control.
 
 mod audio;
 mod brain;
@@ -14,7 +14,7 @@ use audio::{
 };
 #[cfg(test)]
 use brain::strip_wake_prefix;
-use brain::{groq_stt, AtlasBrain};
+use brain::{groq_stt, JarvisBrain};
 use ha::HaClient;
 use pc::{execute_pc_action, get_telemetry_snapshot};
 use vosk::VoskWakeSpotter;
@@ -43,9 +43,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HICON, ICONINFO, IDOK, MB_ICONWARNING, MB_OK, MB_SYSTEMMODAL, MF_SEPARATOR,
-    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
+    GetSystemMetrics, LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDOK, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, MB_SYSTEMMODAL, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
     WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 
@@ -79,7 +80,7 @@ struct SharedState {
 fn log_line(base: &Path, msg: &str) {
     let line = format!("[{}] {}\n", HaClient::now_ist_string(), msg);
     println!("{}", line.trim_end());
-    let log_path = base.join("atlas.log");
+    let log_path = base.join("jarvis.log");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
         let _ = f.write_all(line.as_bytes());
     }
@@ -107,12 +108,12 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 fn run_goodnight(ssh_alias: &str, base: &Path) {
     let _ = Command::new("shutdown.exe")
-        .args(["/s", "/t", "10", "/c", "Atlas Good Night: Shutting down PC in 10 seconds."])
+        .args(["/s", "/t", "10", "/c", "Jarvis Good Night: Shutting down PC in 10 seconds."])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 
     std::thread::spawn(|| {
-        let title = to_wide("Atlas - Good Night Countdown (10s)");
+        let title = to_wide("Jarvis - Good Night Countdown (10s)");
         let msg = to_wide("Good Night!\n\nYour PC will shut down in 10 seconds.\nClick OK to CANCEL shutdown.");
         let res = unsafe {
             MessageBoxW(
@@ -152,7 +153,7 @@ fn run_goodnight(ssh_alias: &str, base: &Path) {
 
 fn set_tray_tip(hwnd: HWND, state: &SharedState) {
     let st = state.status.lock().unwrap().clone();
-    let tip = format!("Atlas [Arise Atlas] ({})", st);
+    let tip = format!("Jarvis ({})", st);
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -165,7 +166,6 @@ fn set_tray_tip(hwnd: HWND, state: &SharedState) {
 }
 
 fn start_health_http(port: u16, shared: Arc<SharedState>) {
-    // Prime CPU telemetry counters once before requests arrive
     let _ = get_telemetry_snapshot(true, "", "");
     std::thread::spawn(move || {
         let addr = format!("0.0.0.0:{}", port);
@@ -231,7 +231,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         .cloned()
         .unwrap_or_else(|| "server".into());
 
-    let mut brain = AtlasBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token));
+    let mut brain = JarvisBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token));
     let wake_chime = build_chime_samples(587.33, 880.00);
     let done_chime = build_chime_samples(659.25, 440.00);
     let mut agc = SoftMicAgc::new();
@@ -257,11 +257,10 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         *shared.mic_name.lock().unwrap() = mic.device_name.clone();
         log_line(
             base,
-            &format!("Atlas listening on WASAPI [{}] for 'Arise Atlas'", mic.device_name),
+            &format!("Jarvis listening on WASAPI [{}] for 'Jarvis' or 'Hey Jarvis'", mic.device_name),
         );
         update_status("listening");
 
-        // Keep ~4s rolling raw audio buffer (50 x 80ms chunks) to capture one-breath wake+command
         let mut pre_buf: VecDeque<(Vec<f32>, f32)> = VecDeque::with_capacity(55);
 
         while !shared.stop.load(Ordering::Relaxed) {
@@ -293,7 +292,6 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             if let Some(ref hit) = wake_hit {
-                // Acoustic SNR gate over the last ~2.4s (30 chunks) so faint distant echoes do not trigger
                 let max_rms = pre_buf
                     .iter()
                     .rev()
@@ -322,7 +320,6 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     .flat_map(|(c, _)| c.iter().copied())
                     .collect();
                 if let Some(tail) = record_command_raw(&mic.rx, &mut agc) {
-                    // Only append tail if extra speech kept coming after wake
                     if tail.len() > 2560 {
                         combined.extend_from_slice(&tail);
                     }
@@ -359,7 +356,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     *shared.last_backend.lock().unwrap() = brain.last_backend.clone();
                                     log_line(
                                         base,
-                                        &format!("Atlas ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
+                                        &format!("Jarvis ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
                                     );
                                     update_status("speaking");
                                     if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
@@ -402,8 +399,23 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     }
 }
 
-fn create_atlas_tray_icon() -> HICON {
+fn load_jarvis_tray_icon(hinst: HANDLE) -> HICON {
     unsafe {
+        let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+        let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        let res_icon = LoadImageW(
+            hinst,
+            1 as *const u16,
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        ) as HICON;
+        if !res_icon.is_null() {
+            return res_icon;
+        }
+
+        // Fallback cyan GDI Arc Reactor icon
         let hdc_screen = windows_sys::Win32::Graphics::Gdi::GetDC(0 as HWND);
         let hdc_mem = CreateCompatibleDC(hdc_screen);
         let hbm_color = CreateCompatibleBitmap(hdc_screen, 32, 32);
@@ -412,7 +424,7 @@ fn create_atlas_tray_icon() -> HICON {
 
         let bg_brush = CreateBrushIndirect(&LOGBRUSH {
             lbStyle: 0,
-            lbColor: 0x002A170F,
+            lbColor: 0x00261309,
             lbHatch: 0,
         });
         let rc = windows_sys::Win32::Foundation::RECT {
@@ -424,19 +436,19 @@ fn create_atlas_tray_icon() -> HICON {
         FillRect(hdc_mem, &rc, bg_brush);
         DeleteObject(bg_brush);
 
-        let ring_pen = CreatePen(PS_SOLID as i32, 3, 0x00F8BD38);
-        let core_brush = CreateBrushIndirect(&LOGBRUSH {
+        let ring_pen = CreatePen(PS_SOLID as i32, 3, 0x00FFE100);
+        let inner_brush = CreateBrushIndirect(&LOGBRUSH {
             lbStyle: 0,
-            lbColor: 0x00F8BD38,
+            lbColor: 0x00FFD812,
             lbHatch: 0,
         });
         let p_old = SelectObject(hdc_mem, ring_pen);
-        let b_old = SelectObject(hdc_mem, core_brush);
+        let b_old = SelectObject(hdc_mem, inner_brush);
         Ellipse(hdc_mem, 4, 4, 28, 28);
         SelectObject(hdc_mem, p_old);
         SelectObject(hdc_mem, b_old);
         DeleteObject(ring_pen);
-        DeleteObject(core_brush);
+        DeleteObject(inner_brush);
         SelectObject(hdc_mem, old);
         DeleteDC(hdc_mem);
         windows_sys::Win32::Graphics::Gdi::ReleaseDC(0 as HWND, hdc_screen);
@@ -476,7 +488,7 @@ unsafe extern "system" fn wnd_proc(
                     hmenu,
                     MF_STRING,
                     ID_LISTEN_NOW,
-                    to_wide("Listen Now (Arise Atlas)").as_ptr(),
+                    to_wide("Listen Now (Hey Jarvis)").as_ptr(),
                 );
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                 AppendMenuW(
@@ -489,10 +501,10 @@ unsafe extern "system" fn wnd_proc(
                     hmenu,
                     MF_STRING,
                     ID_OPEN_LOG,
-                    to_wide("View Atlas Log").as_ptr(),
+                    to_wide("View Jarvis Log").as_ptr(),
                 );
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-                AppendMenuW(hmenu, MF_STRING, ID_EXIT, to_wide("Exit Atlas").as_ptr());
+                AppendMenuW(hmenu, MF_STRING, ID_EXIT, to_wide("Exit Jarvis").as_ptr());
 
                 let mut pt: POINT = std::mem::zeroed();
                 GetCursorPos(&mut pt);
@@ -519,7 +531,7 @@ unsafe extern "system" fn wnd_proc(
                         let _ = execute_pc_action("open_url", Some(&st.ha_url), None);
                     }
                     ID_OPEN_LOG => {
-                        let logp = st.base_dir.join("atlas.log").to_string_lossy().to_string();
+                        let logp = st.base_dir.join("jarvis.log").to_string_lossy().to_string();
                         let _ = Command::new("notepad.exe").arg(logp).spawn();
                     }
                     ID_EXIT => {
@@ -549,7 +561,7 @@ fn resolve_base_dir() -> PathBuf {
 }
 
 fn main() {
-    let mutex_name = to_wide("Local\\Atlas_Voice_Assistant_Single");
+    let mutex_name = to_wide("Local\\Jarvis_Voice_Assistant_Single");
     let _mutex = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
     if unsafe { GetLastError() } == 183 {
         return;
@@ -562,7 +574,8 @@ fn main() {
         .cloned()
         .unwrap_or_else(|| "http://192.168.1.50:8123".into());
     let http_port: u16 = env
-        .get("ATLAS_HTTP_PORT")
+        .get("JARVIS_HTTP_PORT")
+        .or_else(|| env.get("ATLAS_HTTP_PORT"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(9877);
 
@@ -585,7 +598,7 @@ fn main() {
 
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let cls = to_wide("AtlasNativeTrayWnd");
+        let cls = to_wide("JarvisNativeTrayWnd");
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wnd_proc),
@@ -602,7 +615,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
-            to_wide("Atlas").as_ptr(),
+            to_wide("Jarvis").as_ptr(),
             0,
             0,
             0,
@@ -615,7 +628,7 @@ fn main() {
         );
         *shared.hwnd.lock().unwrap() = hwnd as usize;
 
-        let icon = create_atlas_tray_icon();
+        let icon = load_jarvis_tray_icon(hinst);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -623,7 +636,7 @@ fn main() {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = icon;
-        let tip = "Atlas [Arise Atlas] (starting)";
+        let tip = "Jarvis (starting)";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
             *dst = src;
         }
@@ -688,35 +701,30 @@ mod tests {
             audio::format_for_speech("Good afternoon Gourav, Gourav's PC is cool."),
             "Good afternoon Gawruv, Gawruv's PC is cool."
         );
+        assert_eq!(audio::format_for_speech("gourav"), "Gawruv");
+        assert_eq!(strip_wake_prefix("Jarvis, open Valorant"), "open Valorant");
         assert_eq!(
-            audio::format_for_speech("gourav"),
-            "Gawruv"
-        );
-        assert_eq!(
-            strip_wake_prefix("Arise Atlas, open Valorant"),
-            "open Valorant"
-        );
-        assert_eq!(
-            strip_wake_prefix("Arise, Atlas. What time is sunrise?"),
+            strip_wake_prefix("Hey Jarvis. What time is sunrise?"),
             "What time is sunrise?"
         );
     }
 
     #[test]
-    fn test_vosk_arise_atlas_no_false_positives() {
+    fn test_vosk_jarvis_no_false_positives() {
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
         let vosk_dir = base.join("models\\vosk-model-small-en-in-0.4");
         let mut spotter = VoskWakeSpotter::new(&base, &vosk_dir).expect("vosk init");
 
         for (phrase, expect) in [
-            ("Arise Atlas", true),
-            ("Arise Atlas, how is the weather today?", true),
+            ("Jarvis", true),
+            ("Hey Jarvis", true),
+            ("Hey Jarvis, how is the weather today?", true),
+            ("Jarvis open Valorant", true),
             ("Hey", false),
             ("Hey guys welcome back to the video", false),
             ("Playing sound through my speakers", false),
-            ("Atlas is pretty good", false),
-            ("At last we are finished", false),
-            ("Rise up and check your browser", false),
+            ("Customer service is nervous about this", false),
+            ("Java update is always annoying in the office", false),
             ("Come to the TV", false),
         ] {
             spotter.reset();
@@ -742,18 +750,17 @@ mod tests {
                 }
             }
             println!(
-                "0.008x Vosk AriseAtlas | {:38} | expect={} | hits={:?}",
+                "0.008x Vosk Jarvis | {:44} | expect={} | hits={:?}",
                 phrase, expect, hits
             );
             assert_eq!(
                 !hits.is_empty(),
                 expect,
-                "Failed Arise Atlas Vosk check for '{}'",
+                "Failed Jarvis Vosk check for '{}'",
                 phrase
             );
         }
 
-        // Verify 0.005x ultra-soft command capture + Groq Whisper STT + WASAPI output
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
         let cmd_speech = piper_synth_16k_test(&base, "How is the weather today?");
         let mut agc = SoftMicAgc::new();
@@ -784,6 +791,7 @@ mod tests {
         println!("PC stats: {}", stats);
         assert_eq!(stats["online"], true);
         assert_eq!(stats["ok"], true);
+        assert_eq!(stats["assistant"], "Jarvis");
         assert!(stats["ram_total_gb"].as_f64().unwrap_or(0.0) > 1.0);
 
         let apps = execute_pc_action("list_apps", None, None);
@@ -805,7 +813,6 @@ mod tests {
         let wins = execute_pc_action("list_windows", None, None);
         assert_eq!(wins["ok"], true);
 
-        // Games must NEVER be closed
         let deny_game = execute_pc_action("close_app", Some("valorant"), None);
         assert_eq!(deny_game["ok"], false);
         let deny_steam = execute_pc_action("close_app", Some("It Takes Two"), None);
@@ -821,7 +828,7 @@ mod tests {
         assert!(summary.contains("Next sunrise"), "Missing sunrise");
         assert!(summary.contains("Daily weather forecast"), "Missing forecast");
 
-        let mut brain = AtlasBrain::new(env["GROQ_API_KEY"].clone(), ha);
+        let mut brain = JarvisBrain::new(env["GROQ_API_KEY"].clone(), ha);
         let ans = brain
             .ask("What time is sunrise tomorrow?")
             .expect("ask failed");
