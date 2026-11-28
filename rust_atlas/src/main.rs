@@ -45,7 +45,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW,
+    GetSystemMetrics, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDOK, IMAGE_ICON,
     LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, MB_SYSTEMMODAL, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
@@ -63,6 +63,7 @@ extern "system" {
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_UPDATE_TRAY_TIP: u32 = WM_APP + 2;
 const ID_LISTEN_NOW: usize = 1001;
 const ID_TOGGLE_ADVANCED: usize = 1002;
 const ID_OPEN_HA: usize = 1003;
@@ -251,7 +252,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         *shared.status.lock().unwrap() = st.to_string();
         let h = *shared.hwnd.lock().unwrap();
         if h != 0 {
-            set_tray_tip(h as HWND, &shared);
+            unsafe {
+                PostMessageW(h as HWND, WM_UPDATE_TRAY_TIP, 0, 0);
+            }
         }
     };
 
@@ -287,7 +290,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 spotter.reset();
                 update_status("advanced live");
 
-                if let Some(samples) = record_command_raw_opts(&mic.rx, &mut agc, 12, 3) {
+                if let Some(samples) = record_command_raw_opts(
+                    &mic.rx,
+                    &mut agc,
+                    12,
+                    3,
+                    Some(&shared.advanced_mode),
+                ) {
                     adv_idle_start = Instant::now();
                     update_status("thinking");
                     let t0 = Instant::now();
@@ -682,6 +691,12 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_UPDATE_TRAY_TIP => {
+            if let Some(st) = GLOBAL_STATE.get() {
+                set_tray_tip(hwnd, st);
+            }
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -935,7 +950,12 @@ mod tests {
         let txt = groq_stt(&env["GROQ_API_KEY"], &wav).expect("groq_stt failed");
         println!("0.005x normalized Groq STT -> {:?}", txt);
         assert!(txt.to_ascii_lowercase().contains("weather"));
-        play_f32_wasapi(&vec![0.0f32; 480], 48000).expect("WASAPI playback init should succeed");
+        // Verify bounded winmm waveOut handles rapid back-to-back playback cleanly without deadlocks
+        for n in [800usize, 4410, 1200, 3200, 800] {
+            play_f32_wasapi(&vec![0.0f32; n], 22050)
+                .expect("winmm waveOut rapid playback should never hang");
+        }
+        assert_eq!(audio::format_for_speech("What\u{2019}s next, Gourav?"), "What's next, Gawruv?");
     }
 
     #[test]
@@ -956,6 +976,7 @@ mod tests {
 
         let wifi = execute_pc_action("wifi_status", None, None);
         assert_eq!(wifi["ok"], true);
+        assert!(wifi["nearby_network_count"].as_u64().is_some());
 
         let bt = execute_pc_action("bluetooth_status", None, None);
         assert_eq!(bt["ok"], true);

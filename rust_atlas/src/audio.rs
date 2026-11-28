@@ -4,9 +4,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -53,108 +52,108 @@ pub fn build_chime_samples(f1: f32, f2: f32) -> Vec<f32> {
     pcm
 }
 
-fn resample_linear(src: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
-    if src_sr == dst_sr || src.is_empty() {
-        return src.to_vec();
-    }
-    let ratio = dst_sr as f64 / src_sr as f64;
-    let out_len = ((src.len() as f64) * ratio).ceil() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i as f64 / ratio;
-        let idx = (pos as usize).min(src.len() - 1);
-        let next = (idx + 1).min(src.len() - 1);
-        let frac = (pos - idx as f64) as f32;
-        out.push(src[idx] * (1.0 - frac) + src[next] * frac);
-    }
-    out
+#[repr(C)]
+struct WaveFormatEx {
+    w_format_tag: u16,
+    n_channels: u16,
+    n_samples_per_sec: u32,
+    n_avg_bytes_per_sec: u32,
+    n_block_align: u16,
+    w_bits_per_sample: u16,
+    cb_size: u16,
 }
 
-/// Play mono float PCM directly over the default Windows WASAPI playback device.
+#[repr(C)]
+struct WaveHdr {
+    lp_data: *mut u8,
+    dw_buffer_length: u32,
+    dw_bytes_recorded: u32,
+    dw_user: usize,
+    dw_flags: u32,
+    dw_loops: u32,
+    lp_next: *mut WaveHdr,
+    reserved: usize,
+}
+
+#[link(name = "winmm")]
+extern "system" {
+    fn waveOutOpen(
+        phwo: *mut isize,
+        u_device_id: u32,
+        pwfx: *const WaveFormatEx,
+        dw_callback: usize,
+        dw_instance: usize,
+        fdw_open: u32,
+    ) -> u32;
+    fn waveOutPrepareHeader(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutWrite(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutUnprepareHeader(hwo: isize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutReset(hwo: isize) -> u32;
+    fn waveOutClose(hwo: isize) -> u32;
+}
+
+/// Play mono float PCM directly over the default Windows sound device via bounded winmm waveOut.
 pub fn play_f32_wasapi(mono_pcm: &[f32], src_sr: u32) -> Result<(), String> {
     if mono_pcm.is_empty() {
         return Ok(());
     }
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "No default output device found".to_string())?;
-    let cfg = device.default_output_config().map_err(|e| e.to_string())?;
-    let dst_sr = cfg.sample_rate().0;
-    let channels = cfg.channels().max(1) as usize;
-    let resampled = Arc::new(resample_linear(mono_pcm, src_sr, dst_sr));
-    let pos = Arc::new(AtomicUsize::new(0));
-    let finished = Arc::new(AtomicBool::new(false));
-    let total_samples = resampled.len();
-
-    let pos_c = pos.clone();
-    let buf_c = resampled.clone();
-    let fin_c = finished.clone();
-    let stream_cfg: cpal::StreamConfig = cfg.clone().into();
-    let err_fn = |err| eprintln!("WASAPI output error: {}", err);
-
-    let stream = match cfg.sample_format() {
-        cpal::SampleFormat::F32 => device.build_output_stream(
-            &stream_cfg,
-            move |data: &mut [f32], _| {
-                let mut idx = pos_c.load(Ordering::Relaxed);
-                for frame in data.chunks_mut(channels) {
-                    let s = if idx < total_samples {
-                        let v = buf_c[idx];
-                        idx += 1;
-                        v
-                    } else {
-                        0.0
-                    };
-                    for ch in frame.iter_mut() {
-                        *ch = s;
-                    }
-                }
-                pos_c.store(idx, Ordering::Relaxed);
-                if idx >= total_samples {
-                    fin_c.store(true, Ordering::Release);
-                }
-            },
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::I16 => device.build_output_stream(
-            &stream_cfg,
-            move |data: &mut [i16], _| {
-                let mut idx = pos_c.load(Ordering::Relaxed);
-                for frame in data.chunks_mut(channels) {
-                    let s = if idx < total_samples {
-                        let v = (buf_c[idx] * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                        idx += 1;
-                        v
-                    } else {
-                        0
-                    };
-                    for ch in frame.iter_mut() {
-                        *ch = s;
-                    }
-                }
-                pos_c.store(idx, Ordering::Relaxed);
-                if idx >= total_samples {
-                    fin_c.store(true, Ordering::Release);
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => return Err(format!("Unsupported output sample format: {:?}", other)),
+    let mut pcm16: Vec<i16> = Vec::with_capacity(mono_pcm.len());
+    for &s in mono_pcm {
+        pcm16.push((s * 32767.0).clamp(-32768.0, 32767.0) as i16);
     }
-    .map_err(|e| e.to_string())?;
+    let byte_len = (pcm16.len() * 2) as u32;
+    let wfx = WaveFormatEx {
+        w_format_tag: 1, // WAVE_FORMAT_PCM
+        n_channels: 1,
+        n_samples_per_sec: src_sr.max(8000),
+        n_avg_bytes_per_sec: src_sr.max(8000) * 2,
+        n_block_align: 2,
+        w_bits_per_sample: 16,
+        cb_size: 0,
+    };
 
-    stream.play().map_err(|e| e.to_string())?;
-    let expected_ms = ((total_samples as u64 * 1000) / dst_sr.max(1) as u64) + 1200;
-    let deadline = Instant::now() + Duration::from_millis(expected_ms);
-    while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    unsafe {
+        let mut hwo: isize = 0;
+        let rc = waveOutOpen(&mut hwo, u32::MAX, &wfx, 0, 0, 0);
+        if rc != 0 || hwo == 0 {
+            return Err(format!("waveOutOpen failed with code {}", rc));
+        }
+
+        let mut hdr = WaveHdr {
+            lp_data: pcm16.as_mut_ptr() as *mut u8,
+            dw_buffer_length: byte_len,
+            dw_bytes_recorded: 0,
+            dw_user: 0,
+            dw_flags: 0,
+            dw_loops: 0,
+            lp_next: std::ptr::null_mut(),
+            reserved: 0,
+        };
+        let hdr_sz = std::mem::size_of::<WaveHdr>() as u32;
+        let p_rc = waveOutPrepareHeader(hwo, &mut hdr, hdr_sz);
+        if p_rc != 0 {
+            waveOutClose(hwo);
+            return Err(format!("waveOutPrepareHeader failed ({})", p_rc));
+        }
+
+        let w_rc = waveOutWrite(hwo, &mut hdr, hdr_sz);
+        if w_rc != 0 {
+            waveOutUnprepareHeader(hwo, &mut hdr, hdr_sz);
+            waveOutClose(hwo);
+            return Err(format!("waveOutWrite failed ({})", w_rc));
+        }
+
+        let expected_ms = ((mono_pcm.len() as u64 * 1000) / src_sr.max(1) as u64) + 1500;
+        let deadline = Instant::now() + Duration::from_millis(expected_ms);
+        while (std::ptr::read_volatile(&hdr.dw_flags) & 1) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // Ensure acoustic tail settles before returning to mic capture
+        std::thread::sleep(Duration::from_millis(160));
+        waveOutReset(hwo);
+        waveOutUnprepareHeader(hwo, &mut hdr, hdr_sz);
+        waveOutClose(hwo);
     }
-    // Wait for Windows audio endpoint buffer to finish playing physical speaker tail
-    std::thread::sleep(Duration::from_millis(240));
-    drop(stream);
     Ok(())
 }
 
@@ -184,6 +183,12 @@ pub fn floats_to_wav16k(samples: &[f32]) -> Vec<u8> {
 
 /// Rewrites words whose standard spelling eSpeak/Piper mispronounces (preserving text logs).
 pub fn format_for_speech(text: &str) -> String {
+    let cleaned = text
+        .replace('\u{2019}', "'")
+        .replace('\u{2018}', "'")
+        .replace(['\u{201C}', '\u{201D}'], "\"")
+        .replace(['\u{2014}', '\u{2013}'], ", ");
+    let text = cleaned.as_str();
     let mut out = String::with_capacity(text.len() + 8);
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -437,7 +442,7 @@ pub fn is_self_echo(stt_text: &str, last_reply: &str) -> bool {
 
 /// Capture command using RAW RMS against real room baseline, then peak-normalize once at the end.
 pub fn record_command_raw(rx: &mpsc::Receiver<Vec<f32>>, agc: &mut SoftMicAgc) -> Option<Vec<f32>> {
-    record_command_raw_opts(rx, agc, 6, 2)
+    record_command_raw_opts(rx, agc, 6, 2, None)
 }
 
 pub fn record_command_raw_opts(
@@ -445,6 +450,7 @@ pub fn record_command_raw_opts(
     agc: &mut SoftMicAgc,
     wait_secs: u64,
     min_speech_chunks: usize,
+    keep_active: Option<&AtomicBool>,
 ) -> Option<Vec<f32>> {
     let mut recorded: Vec<f32> = Vec::with_capacity(16000 * 6);
     let mut speech_started = false;
@@ -456,6 +462,9 @@ pub fn record_command_raw_opts(
     let speech_thresh = (agc.baseline_raw_rms * 2.3).max(0.0012);
 
     while Instant::now() < hard_deadline {
+        if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {
+            return None;
+        }
         let mut raw_chunk = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(c) => c,
             Err(_) => {

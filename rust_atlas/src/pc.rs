@@ -606,6 +606,23 @@ fn wifi_status() -> Value {
             }
         }
     }
+    let nets_raw = Command::new("netsh")
+        .args(["wlan", "show", "networks", "mode=bssid"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let mut nearby_ssids: Vec<String> = Vec::new();
+    for line in nets_raw.lines() {
+        let t = line.trim();
+        if t.starts_with("SSID ") {
+            if let Some((_, val)) = t.split_once(':') {
+                let s = val.trim();
+                nearby_ssids.push(if s.is_empty() { "<Hidden>".into() } else { s.to_string() });
+            }
+        }
+    }
+
     let profiles: Vec<String> = prof_raw
         .lines()
         .filter_map(|l| l.split_once("All User Profile").and_then(|(_, r)| r.split_once(':')).map(|(_, n)| n.trim().to_string()))
@@ -621,6 +638,8 @@ fn wifi_status() -> Value {
         "wifi_state": state,
         "wifi_ssid": ssid,
         "wifi_signal": signal,
+        "nearby_network_count": nearby_ssids.len(),
+        "nearby_networks": nearby_ssids,
         "saved_profiles": profiles,
         "active_adapters": adapters,
     })
