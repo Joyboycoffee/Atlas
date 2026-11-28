@@ -5,6 +5,7 @@ Native Windows Rust voice assistant (`jarvis.exe`) integrated with Home Assistan
 ## Features
 - **Zero Linux / Zero Docker / Zero Heavy Local GPU Models:** Runs natively as a ~2.5 MB Win32 tray binary (~105 MB idle RAM, `< 0.3%` idle CPU) with a transparent Arc Reactor tray icon.
 - **Zero-False-Trigger `"Jarvis"` / `"Hey Jarvis"` Wake Word:** Uses `libvosk` strict confidence gating paired with phonetic distractor traps (`["jarvis", "hey jarvis", "hey", "service", "nervous", "java", ... , "[unk]"]`), adaptive WASAPI AGC, and a rolling pre-buffer to capture one-breath commands seamlessly.
+- **Live Endless Conversation (`Advanced Mode`):** Say `"Hey Jarvis, turn on advanced mode"` (or toggle in tray) for continuous wake-word-free conversation & live tool execution with speaker-tail buffer drain and self-echo suppression so Jarvis never loops on his own voice.
 - **Native WASAPI Audio:** Captures from USB microphone at 48 kHz (3:1 decimation to 16 kHz) and plays chimes/speech cleanly via Windows WASAPI, including tuned phonetic pronunciation (`Gourav` -> `Gawruv`).
 - **Full Safe Windows PC Control (`pc_control`):**
   - Open installed Steam / Riot / HoYoPlay / Start Menu games & apps dynamically (explicitly prevents closing games)

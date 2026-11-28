@@ -11,6 +11,24 @@ use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+pub fn build_soft_pip() -> Vec<f32> {
+    let sr = 44100usize;
+    let n = (sr as f32 * 0.045) as usize;
+    let mut pcm = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / sr as f32;
+        let env = if i < 160 {
+            i as f32 / 160.0
+        } else if i > n.saturating_sub(350) {
+            ((n - i) as f32 / 350.0).max(0.0)
+        } else {
+            1.0
+        };
+        pcm.push((2.0 * std::f32::consts::PI * 740.0 * t).sin() * 0.16 * env);
+    }
+    pcm
+}
+
 pub fn build_chime_samples(f1: f32, f2: f32) -> Vec<f32> {
     let sr = 44100usize;
     let n1 = (sr as f32 * 0.060) as usize;
@@ -134,8 +152,8 @@ pub fn play_f32_wasapi(mono_pcm: &[f32], src_sr: u32) -> Result<(), String> {
     while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Brief hardware buffer drain tail so the final syllable isn't clipped
-    std::thread::sleep(Duration::from_millis(120));
+    // Wait for Windows audio endpoint buffer to finish playing physical speaker tail
+    std::thread::sleep(Duration::from_millis(240));
     drop(stream);
     Ok(())
 }
@@ -394,16 +412,48 @@ pub fn drain_mic(rx: &mpsc::Receiver<Vec<f32>>, dur: Duration) {
     while rx.try_recv().is_ok() {}
 }
 
+/// Filters out accidental residual self-echo from speakers right after Jarvis speaks.
+pub fn is_self_echo(stt_text: &str, last_reply: &str) -> bool {
+    let norm = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect()
+    };
+    let stt_words = norm(stt_text);
+    let reply_words = norm(last_reply);
+    if stt_words.len() < 3 || reply_words.is_empty() {
+        return false;
+    }
+    let stt_lower = stt_text.to_ascii_lowercase();
+    for ctrl in ["jarvis", "turn off", "exit advanced", "stop listening", "good night"] {
+        if stt_lower.contains(ctrl) {
+            return false;
+        }
+    }
+    let matched = stt_words.iter().filter(|w| reply_words.contains(w)).count();
+    matched >= 3 && matched * 4 >= stt_words.len() * 3
+}
+
 /// Capture command using RAW RMS against real room baseline, then peak-normalize once at the end.
 pub fn record_command_raw(rx: &mpsc::Receiver<Vec<f32>>, agc: &mut SoftMicAgc) -> Option<Vec<f32>> {
+    record_command_raw_opts(rx, agc, 6, 2)
+}
+
+pub fn record_command_raw_opts(
+    rx: &mpsc::Receiver<Vec<f32>>,
+    agc: &mut SoftMicAgc,
+    wait_secs: u64,
+    min_speech_chunks: usize,
+) -> Option<Vec<f32>> {
     let mut recorded: Vec<f32> = Vec::with_capacity(16000 * 6);
     let mut speech_started = false;
     let mut speech_chunks = 0usize;
     let mut silence_chunks = 0usize;
-    let wait_deadline = Instant::now() + Duration::from_secs(6);
-    let hard_deadline = Instant::now() + Duration::from_secs(12);
-    let silence_limit = 9usize; // 9 * 80ms = 0.72s trailing silence cutoff
-    let speech_thresh = (agc.baseline_raw_rms * 2.2).max(0.0011);
+    let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
+    let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 12);
+    let silence_limit = 14usize; // 14 * 80ms = 1.12s trailing silence allows brief mid-sentence pauses
+    let speech_thresh = (agc.baseline_raw_rms * 2.3).max(0.0012);
 
     while Instant::now() < hard_deadline {
         let mut raw_chunk = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -444,7 +494,7 @@ pub fn record_command_raw(rx: &mpsc::Receiver<Vec<f32>>, agc: &mut SoftMicAgc) -
         }
     }
 
-    if speech_chunks < 2 {
+    if speech_chunks < min_speech_chunks {
         return None;
     }
 

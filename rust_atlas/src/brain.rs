@@ -81,6 +81,8 @@ pub struct JarvisBrain {
     history: Vec<Value>,
     last_turn: Instant,
     pub pending_goodnight: bool,
+    pub pending_advanced_mode: Option<bool>,
+    pub advanced_mode_active: bool,
     pub last_backend: String,
 }
 
@@ -92,6 +94,8 @@ impl JarvisBrain {
             history: Vec::new(),
             last_turn: Instant::now() - Duration::from_secs(300),
             pending_goodnight: false,
+            pending_advanced_mode: None,
+            advanced_mode_active: false,
             last_backend: "none".into(),
         }
     }
@@ -149,6 +153,20 @@ impl JarvisBrain {
         arr.push(json!({
             "type": "function",
             "function": {
+                "name": "set_advanced_mode",
+                "description": "Enable or disable continuous live conversation mode (Advanced Mode) so Gourav can talk freely without repeating the Jarvis wake word. Call enabled=true when he asks to turn on/start advanced or live conversation mode, and enabled=false when he asks to turn off/exit/stop advanced mode.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {"type": "boolean"}
+                    },
+                    "required": ["enabled"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
                 "name": "good_night",
                 "description": "Run the Good Night shutdown routine when the user explicitly says good night: arms a 10-second cancellable PC shutdown countdown and powers off the HP home server.",
                 "parameters": {"type": "object", "properties": {}}
@@ -193,6 +211,11 @@ impl JarvisBrain {
             self.pending_goodnight = true;
             return json!({"ok": true, "pc_timer_seconds": 10, "server_poweroff": true});
         }
+        if name == "set_advanced_mode" {
+            let enabled = args["enabled"].as_bool().unwrap_or(true);
+            self.pending_advanced_mode = Some(enabled);
+            return json!({"ok": true, "advanced_mode": enabled});
+        }
         if name == "ha_call_service" {
             let d = args["domain"].as_str().unwrap_or("");
             let s = args["service"].as_str().unwrap_or("");
@@ -214,7 +237,12 @@ impl JarvisBrain {
     }
 
     pub fn ask(&mut self, user_text: &str) -> Result<String, String> {
-        if self.last_turn.elapsed() > Duration::from_secs(150) {
+        let hist_ttl = if self.advanced_mode_active {
+            Duration::from_secs(900)
+        } else {
+            Duration::from_secs(240)
+        };
+        if self.last_turn.elapsed() > hist_ttl {
             self.history.clear();
         }
 
@@ -229,23 +257,33 @@ impl JarvisBrain {
             )
         };
 
+        let mode_note = if self.advanced_mode_active {
+            "LIVE CONVERSATION (ADVANCED MODE) IS ACTIVE: Gourav does not need the wake word right now and is talking continuously; respond naturally like a live partner and handle commands immediately."
+        } else {
+            "Standby wake mode is active (Gourav can say 'Hey Jarvis, turn on advanced mode' anytime for hands-free live conversation)."
+        };
+
         let sys_prompt = format!(
-            "You are Jarvis, Gourav's sharp, witty, ultra-fast male AI assistant on his Windows PC (wake words: 'Jarvis' or 'Hey Jarvis'). \
-            About Gourav: he lives in Shimla, Himachal Pradesh; his sister's name is Parut; he uses an RTX 3070 PC, an HP laptop Home Assistant server, and an NFC Command Deck. \
+            "You are Jarvis, Gourav's sharp, witty, ultra-fast male AI assistant. \
+            HARDWARE & RUNTIME IDENTITY (CRITICAL FACTS): You run natively on Gourav's Windows Desktop PC ('Gourav-PC', Ryzen 5 7600X, RTX 3070, LAN 192.168.1.69) as jarvis.exe — you do NOT run on his HP laptop! His HP laptop (192.168.1.50) only hosts Home Assistant, go2rtc camera relay, and Cloudflare Tunnel, which you control remotely over the LAN. \
+            About Gourav: he lives in Shimla, Himachal Pradesh; his sister's name is Parut; he uses an NFC Command Deck on his PC. \
+            {} \
             Current local date and time (IST) is {}.{}\n\
             STRICT RULES:\n\
             1. Use ha_call_service for Home Assistant devices with exact entity_ids from Controllable devices.\n\
             2. Use pc_control for Windows PC tasks: launching games/apps (check list_apps if unsure), switching sound devices (check audio_status if unsure), volume/media, Bluetooth/Wi-Fi, HID devices, window or system transparency, screen lock/off, or pc_stats. NEVER attempt to close games.\n\
-            3. NEVER invent bills, units, temperatures, weather, or sunrise/sunset times.\n\
-            4. Only confirm actions whose tool result returned ok=true; report the real reason cleanly if ok=false.\n\
-            5. Reply in 1 to 2 clear natural spoken sentences. Never say entity_ids aloud. \
+            3. Use set_advanced_mode when Gourav asks to enter/enable or exit/turn off Advanced Mode.\n\
+            4. NEVER invent bills, units, temperatures, weather, or sunrise/sunset times.\n\
+            5. Only confirm actions whose tool result returned ok=true; report the real reason cleanly if ok=false.\n\
+            6. Reply in 1 to 3 clear natural spoken sentences. Never say entity_ids aloud. \
             Keep clock times like 6:59 AM as digits and write symbols in words (rupees, percent, degrees Celsius). \
             No markdown, bullet points, asterisks, emojis, or thinking tags.",
-            now_str, ha_block
+            mode_note, now_str, ha_block
         );
 
         let mut messages = vec![json!({"role": "system", "content": sys_prompt})];
-        let start = self.history.len().saturating_sub(8);
+        let keep = if self.advanced_mode_active { 16 } else { 8 };
+        let start = self.history.len().saturating_sub(keep);
         messages.extend_from_slice(&self.history[start..]);
         messages.push(json!({"role": "user", "content": user_text}));
         let tools = self.tools();

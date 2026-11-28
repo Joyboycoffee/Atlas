@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Jarvis — Ultra-light native Windows Rust voice assistant with "Jarvis" / "Hey Jarvis"
-//! wake words, PC telemetry server (:9877), Home Assistant bridge, and safe Windows PC control.
+//! wake words, continuous live Advanced Conversation Mode, speaker self-echo cancellation,
+//! PC telemetry server (:9877), Home Assistant bridge, and safe Windows PC control.
 
 mod audio;
 mod brain;
@@ -9,8 +10,9 @@ mod pc;
 mod vosk;
 
 use audio::{
-    build_chime_samples, drain_mic, floats_to_wav16k, open_wasapi_16k, play_f32_wasapi,
-    record_command_raw, speak_piper_ryan, SoftMicAgc,
+    build_chime_samples, build_soft_pip, drain_mic, floats_to_wav16k, is_self_echo,
+    open_wasapi_16k, play_f32_wasapi, record_command_raw, record_command_raw_opts,
+    speak_piper_ryan, SoftMicAgc,
 };
 #[cfg(test)]
 use brain::strip_wake_prefix;
@@ -45,9 +47,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDOK, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, MB_SYSTEMMODAL, MF_SEPARATOR, MF_STRING, MSG,
-    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, MB_SYSTEMMODAL, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 
 #[link(name = "kernel32")]
@@ -62,6 +64,7 @@ extern "system" {
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const ID_LISTEN_NOW: usize = 1001;
+const ID_TOGGLE_ADVANCED: usize = 1002;
 const ID_OPEN_HA: usize = 1003;
 const ID_OPEN_LOG: usize = 1005;
 const ID_EXIT: usize = 1006;
@@ -72,6 +75,7 @@ struct SharedState {
     last_backend: Mutex<String>,
     stop: AtomicBool,
     manual_trigger: AtomicBool,
+    advanced_mode: AtomicBool,
     base_dir: PathBuf,
     ha_url: String,
     hwnd: Mutex<usize>,
@@ -153,7 +157,11 @@ fn run_goodnight(ssh_alias: &str, base: &Path) {
 
 fn set_tray_tip(hwnd: HWND, state: &SharedState) {
     let st = state.status.lock().unwrap().clone();
-    let tip = format!("Jarvis ({})", st);
+    let tip = if state.advanced_mode.load(Ordering::Relaxed) {
+        format!("Jarvis [ADVANCED LIVE] ({})", st)
+    } else {
+        format!("Jarvis ({})", st)
+    };
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -178,6 +186,8 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
                 let backend = shared.last_backend.lock().unwrap().clone();
                 let mut snap = get_telemetry_snapshot(true, &mic, &backend);
                 snap["state"] = serde_json::json!(*shared.status.lock().unwrap());
+                snap["advanced_mode"] =
+                    serde_json::json!(shared.advanced_mode.load(Ordering::Relaxed));
                 let body = snap.to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -234,6 +244,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     let mut brain = JarvisBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token));
     let wake_chime = build_chime_samples(587.33, 880.00);
     let done_chime = build_chime_samples(659.25, 440.00);
+    let soft_pip = build_soft_pip();
     let mut agc = SoftMicAgc::new();
 
     let update_status = |st: &str| {
@@ -243,6 +254,10 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             set_tray_tip(h as HWND, &shared);
         }
     };
+
+    let mut last_tts_reply = String::new();
+    let mut last_tts_end = Instant::now() - Duration::from_secs(60);
+    let mut adv_idle_start = Instant::now();
 
     while !shared.stop.load(Ordering::Relaxed) {
         let mic = match open_wasapi_16k() {
@@ -257,13 +272,104 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         *shared.mic_name.lock().unwrap() = mic.device_name.clone();
         log_line(
             base,
-            &format!("Jarvis listening on WASAPI [{}] for 'Jarvis' or 'Hey Jarvis'", mic.device_name),
+            &format!("Jarvis listening on WASAPI [{}] on PC for 'Jarvis' / 'Hey Jarvis'", mic.device_name),
         );
         update_status("listening");
 
         let mut pre_buf: VecDeque<(Vec<f32>, f32)> = VecDeque::with_capacity(55);
 
         while !shared.stop.load(Ordering::Relaxed) {
+            let adv_on = shared.advanced_mode.load(Ordering::Relaxed);
+            brain.advanced_mode_active = adv_on;
+
+            if adv_on {
+                pre_buf.clear();
+                spotter.reset();
+                update_status("advanced live");
+
+                if let Some(samples) = record_command_raw_opts(&mic.rx, &mut agc, 12, 3) {
+                    adv_idle_start = Instant::now();
+                    update_status("thinking");
+                    let t0 = Instant::now();
+                    let wav = floats_to_wav16k(&samples);
+                    match groq_stt(&groq_key, &wav) {
+                        Ok(text) => {
+                            let stt_dt = t0.elapsed().as_secs_f32();
+                            if text.trim().len() <= 1 {
+                                continue;
+                            }
+                            if last_tts_end.elapsed() < Duration::from_secs(4)
+                                && is_self_echo(&text, &last_tts_reply)
+                            {
+                                log_line(base, &format!("Self-echo suppressed ({:.2}s STT): {}", stt_dt, text));
+                                drain_mic(&mic.rx, Duration::from_millis(120));
+                                continue;
+                            }
+                            log_line(base, &format!("User [Adv] ({:.2}s STT): {}", stt_dt, text));
+                            let t1 = Instant::now();
+                            match brain.ask(&text) {
+                                Ok(reply) => {
+                                    let llm_dt = t1.elapsed().as_secs_f32();
+                                    *shared.last_backend.lock().unwrap() = brain.last_backend.clone();
+                                    log_line(
+                                        base,
+                                        &format!("Jarvis [Adv] ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
+                                    );
+                                    update_status("speaking");
+                                    if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
+                                        log_line(base, &format!("TTS error: {}", e));
+                                    }
+                                    // Flush acoustic reverb + speaker ring-out so Jarvis never hears himself
+                                    drain_mic(&mic.rx, Duration::from_millis(480));
+                                    last_tts_reply = reply;
+                                    last_tts_end = Instant::now();
+                                    adv_idle_start = Instant::now();
+
+                                    if let Some(next_adv) = brain.pending_advanced_mode.take() {
+                                        shared.advanced_mode.store(next_adv, Ordering::SeqCst);
+                                        brain.advanced_mode_active = next_adv;
+                                        log_line(base, &format!("Advanced Mode -> {}", next_adv));
+                                    }
+                                    if brain.pending_goodnight {
+                                        brain.pending_goodnight = false;
+                                        shared.advanced_mode.store(false, Ordering::SeqCst);
+                                        run_goodnight(&ssh_alias, base);
+                                    } else if shared.advanced_mode.load(Ordering::Relaxed) {
+                                        let _ = play_f32_wasapi(&soft_pip, 44100);
+                                        drain_mic(&mic.rx, Duration::from_millis(120));
+                                    }
+                                }
+                                Err(e) => {
+                                    log_line(base, &format!("AI error: {}", e));
+                                    let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Sorry, I had a hiccup processing that.");
+                                    drain_mic(&mic.rx, Duration::from_millis(480));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log_line(base, &format!("STT error: {}", e));
+                        }
+                    }
+                } else {
+                    if !shared.advanced_mode.load(Ordering::Relaxed) || shared.stop.load(Ordering::Relaxed) {
+                        update_status("listening");
+                        continue;
+                    }
+                    if adv_idle_start.elapsed() >= Duration::from_secs(300) {
+                        shared.advanced_mode.store(false, Ordering::SeqCst);
+                        brain.advanced_mode_active = false;
+                        log_line(base, "Advanced Mode auto-exited after 5 minutes of silence.");
+                        update_status("speaking");
+                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Five minutes with no speech, returning to wake word standby.");
+                        drain_mic(&mic.rx, Duration::from_millis(480));
+                        last_tts_end = Instant::now();
+                        update_status("listening");
+                    }
+                }
+                continue;
+            }
+
+            // Standby Wake-Word Mode ("Jarvis" / "Hey Jarvis")
             let mut manual = false;
             let mut wake_hit = None;
 
@@ -333,7 +439,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 if let Err(e) = play_f32_wasapi(&wake_chime, 44100) {
                     log_line(base, &format!("Wake chime playback error: {}", e));
                 }
-                drain_mic(&mic.rx, Duration::from_millis(100));
+                drain_mic(&mic.rx, Duration::from_millis(120));
                 record_command_raw(&mic.rx, &mut agc)
             };
 
@@ -362,7 +468,20 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
                                         log_line(base, &format!("TTS error: {}", e));
                                     }
-                                    drain_mic(&mic.rx, Duration::from_millis(250));
+                                    drain_mic(&mic.rx, Duration::from_millis(480));
+                                    last_tts_reply = reply;
+                                    last_tts_end = Instant::now();
+
+                                    if let Some(next_adv) = brain.pending_advanced_mode.take() {
+                                        shared.advanced_mode.store(next_adv, Ordering::SeqCst);
+                                        brain.advanced_mode_active = next_adv;
+                                        adv_idle_start = Instant::now();
+                                        log_line(base, &format!("Advanced Mode -> {}", next_adv));
+                                        if next_adv {
+                                            let _ = play_f32_wasapi(&soft_pip, 44100);
+                                            drain_mic(&mic.rx, Duration::from_millis(120));
+                                        }
+                                    }
                                     if brain.pending_goodnight {
                                         brain.pending_goodnight = false;
                                         run_goodnight(&ssh_alias, base);
@@ -375,6 +494,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                         &ryan_onnx,
                                         "Sorry, I could not process that right now.",
                                     );
+                                    drain_mic(&mic.rx, Duration::from_millis(480));
                                 }
                             }
                         }
@@ -386,6 +506,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                             &ryan_onnx,
                             "I could not reach transcription right now.",
                         );
+                        drain_mic(&mic.rx, Duration::from_millis(480));
                     }
                 }
             } else {
@@ -394,7 +515,11 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
             pre_buf.clear();
             spotter.reset();
-            update_status("listening");
+            if shared.advanced_mode.load(Ordering::Relaxed) {
+                update_status("advanced live");
+            } else {
+                update_status("listening");
+            }
         }
     }
 }
@@ -415,7 +540,6 @@ fn load_jarvis_tray_icon(hinst: HANDLE) -> HICON {
             return res_icon;
         }
 
-        // Fallback cyan GDI Arc Reactor icon
         let hdc_screen = windows_sys::Win32::Graphics::Gdi::GetDC(0 as HWND);
         let hdc_mem = CreateCompatibleDC(hdc_screen);
         let hbm_color = CreateCompatibleBitmap(hdc_screen, 32, 32);
@@ -484,11 +608,21 @@ unsafe extern "system" fn wnd_proc(
                 }
             } else if ev == WM_RBUTTONUP {
                 let hmenu = CreatePopupMenu();
+                let adv = GLOBAL_STATE
+                    .get()
+                    .map(|s| s.advanced_mode.load(Ordering::Relaxed))
+                    .unwrap_or(false);
                 AppendMenuW(
                     hmenu,
                     MF_STRING,
                     ID_LISTEN_NOW,
                     to_wide("Listen Now (Hey Jarvis)").as_ptr(),
+                );
+                AppendMenuW(
+                    hmenu,
+                    MF_STRING | if adv { MF_CHECKED } else { MF_UNCHECKED },
+                    ID_TOGGLE_ADVANCED,
+                    to_wide("Advanced Live Mode").as_ptr(),
                 );
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                 AppendMenuW(
@@ -527,6 +661,11 @@ unsafe extern "system" fn wnd_proc(
             if let Some(st) = GLOBAL_STATE.get() {
                 match id {
                     ID_LISTEN_NOW => st.manual_trigger.store(true, Ordering::SeqCst),
+                    ID_TOGGLE_ADVANCED => {
+                        let prev = st.advanced_mode.load(Ordering::Relaxed);
+                        st.advanced_mode.store(!prev, Ordering::SeqCst);
+                        set_tray_tip(hwnd, st);
+                    }
                     ID_OPEN_HA => {
                         let _ = execute_pc_action("open_url", Some(&st.ha_url), None);
                     }
@@ -585,6 +724,7 @@ fn main() {
         last_backend: Mutex::new("groq".into()),
         stop: AtomicBool::new(false),
         manual_trigger: AtomicBool::new(false),
+        advanced_mode: AtomicBool::new(false),
         base_dir: base_dir.clone(),
         ha_url,
         hwnd: Mutex::new(0),
@@ -696,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn test_format_for_speech_and_wake_prefix() {
+    fn test_format_for_speech_wake_and_self_echo() {
         assert_eq!(
             audio::format_for_speech("Good afternoon Gourav, Gourav's PC is cool."),
             "Good afternoon Gawruv, Gawruv's PC is cool."
@@ -707,6 +847,19 @@ mod tests {
             strip_wake_prefix("Hey Jarvis. What time is sunrise?"),
             "What time is sunrise?"
         );
+        // Self-echo suppression checks
+        assert!(is_self_echo(
+            "running on your desktop PC in Shimla",
+            "I am running on your desktop PC in Shimla right now."
+        ));
+        assert!(!is_self_echo(
+            "Turn off advanced mode",
+            "Advanced mode is now active and I am listening."
+        ));
+        assert!(!is_self_echo(
+            "What about tomorrow evening?",
+            "Sunrise is at 7:00 AM tomorrow."
+        ));
     }
 
     #[test]
@@ -736,7 +889,7 @@ mod tests {
             for s in &speech {
                 sig.push(s * 0.008);
             }
-            for idx in 0..20000 {
+            for idx in 0..24000 {
                 sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
             }
 
@@ -761,7 +914,7 @@ mod tests {
             );
         }
 
-        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel(96);
         let cmd_speech = piper_synth_16k_test(&base, "How is the weather today?");
         let mut agc = SoftMicAgc::new();
         agc.baseline_raw_rms = 0.00055;
@@ -770,7 +923,7 @@ mod tests {
             let scaled: Vec<f32> = ch.iter().map(|&s| s * 0.005).collect();
             let _ = tx.send(scaled);
         }
-        for _ in 0..11 {
+        for _ in 0..16 {
             let _ = tx.send(vec![0.0004f32; 1280]);
         }
         let rec = record_command_raw(&rx, &mut agc).expect("record_command_raw soft speech");
@@ -820,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ha_and_groq_brain() {
+    fn test_ha_and_groq_brain_pc_identity_and_advanced_mode() {
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
         let env = load_env(&base.join(".env"));
         let mut ha = HaClient::new(env["HA_URL"].clone(), env["HA_TOKEN"].clone());
@@ -829,10 +982,20 @@ mod tests {
         assert!(summary.contains("Daily weather forecast"), "Missing forecast");
 
         let mut brain = JarvisBrain::new(env["GROQ_API_KEY"].clone(), ha);
-        let ans = brain
-            .ask("What time is sunrise tomorrow?")
-            .expect("ask failed");
-        println!("Brain sunrise reply ({}): {}", brain.last_backend, ans);
-        assert!(!ans.is_empty());
+        let ans_host = brain
+            .ask("Which computer are you currently running on? My HP laptop or my Windows PC?")
+            .expect("host ask failed");
+        println!("Identity reply ({}): {}", brain.last_backend, ans_host);
+        assert!(
+            ans_host.to_ascii_lowercase().contains("pc") || ans_host.to_ascii_lowercase().contains("desktop"),
+            "Expected Jarvis to confirm running on PC, got: {}",
+            ans_host
+        );
+
+        let ans_adv = brain
+            .ask("Turn on advanced mode")
+            .expect("adv ask failed");
+        println!("Advanced mode reply: {} | pending={:?}", ans_adv, brain.pending_advanced_mode);
+        assert_eq!(brain.pending_advanced_mode, Some(true));
     }
 }
