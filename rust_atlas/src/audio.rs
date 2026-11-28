@@ -164,10 +164,36 @@ pub fn floats_to_wav16k(samples: &[f32]) -> Vec<u8> {
     wav
 }
 
+/// Rewrites words whose standard spelling eSpeak/Piper mispronounces (preserving text logs).
+pub fn format_for_speech(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rem = &text[i..];
+        let at_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_start && rem.len() >= 6 && rem[..6].eq_ignore_ascii_case("gourav") {
+            let after = bytes.get(i + 6).copied();
+            if after.map_or(true, |b| !b.is_ascii_alphanumeric()) {
+                // Use possessive 's check if followed by 's cleanly; base IPA gɔːɹʌv ("Gawruv")
+                out.push_str("Gawruv");
+                i += 6;
+                continue;
+            }
+        }
+        let ch = rem.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn speak_piper_ryan(piper_exe: &str, model_onnx: &str, text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Ok(());
     }
+    let spoken = format_for_speech(text);
+    let text = spoken.as_str();
     let mut child = Command::new(piper_exe)
         .args(["--model", model_onnx, "--length_scale", "0.94", "--output-raw"])
         .stdin(Stdio::piped())

@@ -8,10 +8,9 @@ rust_atlas/target/
 *.dll
 *.pdb
 
-# Downloaded Models & Local Engines (run setup or fetch separately)
+# Downloaded Models & Piper TTS Runtime
 models/
 piper/
-llama/
 native/
 *.gguf
 *.onnx

@@ -1,0 +1,1146 @@
+//! Safe native Windows PC control actions for Atlas: games/apps, sound devices,
+//! Bluetooth, Wi-Fi, HID peripherals, window/UI transparency, power, and full stats.
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD,
+};
+use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::System::SystemInformation::{
+    GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
+use windows_sys::Win32::System::Threading::{
+    GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, KEYEVENTF_KEYUP, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BROADCAST, HWND_NOTOPMOST, HWND_TOPMOST,
+    LWA_ALPHA, SC_MONITORPOWER, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNORMAL, WM_SETTINGCHANGE, WM_SYSCOMMAND, WS_EX_LAYERED, WS_EX_TOPMOST,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+struct TelemetryCache {
+    prev_idle: u64,
+    prev_kernel: u64,
+    prev_user: u64,
+    last_cpu_pct: i64,
+    last_gpu_fetch: Option<Instant>,
+    gpu_power_w: f64,
+    gpu_temp_c: f64,
+    gpu_usage: i64,
+}
+
+static TELEMETRY_CACHE: OnceLock<Mutex<TelemetryCache>> = OnceLock::new();
+
+fn telemetry_lock() -> &'static Mutex<TelemetryCache> {
+    TELEMETRY_CACHE.get_or_init(|| {
+        Mutex::new(TelemetryCache {
+            prev_idle: 0,
+            prev_kernel: 0,
+            prev_user: 0,
+            last_cpu_pct: 0,
+            last_gpu_fetch: None,
+            gpu_power_w: 0.0,
+            gpu_temp_c: 0.0,
+            gpu_usage: 0,
+        })
+    })
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn filetime_to_u64(ft: &windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn shell_open(target: &str, args: Option<&str>) -> Result<(), String> {
+    let op = to_wide("open");
+    let file = to_wide(target);
+    let parms = args.map(to_wide);
+    let p_ptr = parms.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    let ret = unsafe {
+        ShellExecuteW(
+            0 as HWND,
+            op.as_ptr(),
+            file.as_ptr(),
+            p_ptr,
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if ret <= 32 {
+        Err(format!("ShellExecuteW failed ({}) for {}", ret, target))
+    } else {
+        Ok(())
+    }
+}
+
+fn run_ps(script: &str) -> Result<String, String> {
+    // Pass UTF-16LE base64 -EncodedCommand to avoid any escaping/quoting bugs
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let b64 = base64_encode(&utf16);
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &b64])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed spawning powershell: {}", e))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else if !stdout.is_empty() {
+        Ok(stdout)
+    } else {
+        Err(if stderr.is_empty() {
+            format!("PowerShell exited with {}", out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for ch in data.chunks(3) {
+        let b0 = ch[0] as u32;
+        let b1 = if ch.len() > 1 { ch[1] as u32 } else { 0 };
+        let b2 = if ch.len() > 2 { ch[2] as u32 } else { 0 };
+        let v = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((v >> 18) & 0x3F) as usize] as char);
+        out.push(TBL[((v >> 12) & 0x3F) as usize] as char);
+        out.push(if ch.len() > 1 { TBL[((v >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if ch.len() > 2 { TBL[(v & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn tap_vk(vk: u16, count: usize) {
+    for _ in 0..count {
+        unsafe {
+            keybd_event(vk as u8, 0, 0, 0);
+            keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn tap_win_combo(key: u8) {
+    unsafe {
+        keybd_event(VK_LWIN as u8, 0, 0, 0);
+        keybd_event(key, 0, 0, 0);
+        keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+pub fn url_encode(q: &str) -> String {
+    let mut out = String::with_capacity(q.len() * 2);
+    for b in q.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn parse_vdf_quoted_strings(line: &str) -> Vec<String> {
+    let mut res = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            let mut s = String::new();
+            while let Some(nc) = chars.next() {
+                if nc == '\\' {
+                    if let Some(esc) = chars.next() {
+                        s.push(esc);
+                    }
+                } else if nc == '"' {
+                    break;
+                } else {
+                    s.push(nc);
+                }
+            }
+            res.push(s);
+        }
+    }
+    res
+}
+
+fn collect_steam_games(out: &mut BTreeMap<String, (String, Option<String>)>) {
+    let vdf_path = PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\libraryfolders.vdf");
+    let mut lib_paths = vec![PathBuf::from(r"C:\Program Files (x86)\Steam")];
+    if let Ok(txt) = std::fs::read_to_string(&vdf_path) {
+        for line in txt.lines() {
+            let qs = parse_vdf_quoted_strings(line);
+            if qs.len() == 2 && qs[0] == "path" {
+                let p = PathBuf::from(qs[1].replace("\\\\", "\\"));
+                if !lib_paths.contains(&p) {
+                    lib_paths.push(p);
+                }
+            }
+        }
+    }
+    for lib in lib_paths {
+        let steamapps = lib.join("steamapps");
+        if let Ok(rd) = std::fs::read_dir(steamapps) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if fname.starts_with("appmanifest_") && fname.ends_with(".acf") {
+                        if let Ok(txt) = std::fs::read_to_string(&p) {
+                            let mut appid = String::new();
+                            let mut name = String::new();
+                            for line in txt.lines() {
+                                let qs = parse_vdf_quoted_strings(line);
+                                if qs.len() == 2 {
+                                    if qs[0] == "appid" {
+                                        appid = qs[1].clone();
+                                    } else if qs[0] == "name" {
+                                        name = qs[1].clone();
+                                    }
+                                }
+                            }
+                            if !appid.is_empty() && !name.is_empty() && !name.contains("Redistributable") {
+                                out.insert(
+                                    name.to_ascii_lowercase(),
+                                    (format!("steam://rungameid/{}", appid), None),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_curated_apps() -> BTreeMap<String, (String, Option<String>)> {
+    let mut map = BTreeMap::new();
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let roam_app = std::env::var("APPDATA").unwrap_or_default();
+    let user_prof = std::env::var("USERPROFILE").unwrap_or_default();
+
+    let insert = |m: &mut BTreeMap<String, (String, Option<String>)>, k: &str, exe: String, args: Option<String>| {
+        m.insert(k.to_string(), (exe, args));
+    };
+
+    let brave = PathBuf::from(&local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
+    let brave_exe = if brave.exists() { brave.to_string_lossy().into_owned() } else { "brave.exe".into() };
+    insert(&mut map, "brave", brave_exe.clone(), None);
+    insert(&mut map, "browser", brave_exe, None);
+    insert(&mut map, "chrome", "chrome.exe".into(), None);
+
+    let disc = PathBuf::from(&local_app).join(r"Discord\Update.exe");
+    if disc.exists() {
+        insert(&mut map, "discord", disc.to_string_lossy().into_owned(), Some("--processStart Discord.exe".into()));
+    } else {
+        insert(&mut map, "discord", "discord:".into(), None);
+    }
+
+    let spot = PathBuf::from(&roam_app).join(r"Spotify\Spotify.exe");
+    insert(&mut map, "spotify", if spot.exists() { spot.to_string_lossy().into_owned() } else { "spotify:".into() }, None);
+    insert(&mut map, "steam", "steam://open/main".into(), None);
+
+    let vlc = PathBuf::from(r"C:\Program Files\VideoLAN\VLC\vlc.exe");
+    insert(&mut map, "vlc", if vlc.exists() { vlc.to_string_lossy().into_owned() } else { "vlc.exe".into() }, None);
+
+    let ins_code = PathBuf::from(&local_app).join(r"Programs\Microsoft VS Code Insiders\Code - Insiders.exe");
+    let std_code = PathBuf::from(&local_app).join(r"Programs\Microsoft VS Code\Code.exe");
+    let code_exe = if ins_code.exists() {
+        ins_code.to_string_lossy().into_owned()
+    } else if std_code.exists() {
+        std_code.to_string_lossy().into_owned()
+    } else {
+        "code".into()
+    };
+    insert(&mut map, "vscode", code_exe.clone(), None);
+    insert(&mut map, "vs code", code_exe.clone(), None);
+    insert(&mut map, "code", code_exe, None);
+
+    let genshin = PathBuf::from(r"E:\Games\HoYoPlay\games\Genshin Impact game\GenshinImpact.exe");
+    if genshin.exists() {
+        let g_exe = genshin.to_string_lossy().into_owned();
+        insert(&mut map, "genshin impact", g_exe.clone(), None);
+        insert(&mut map, "genshin", g_exe, None);
+    }
+    let riot = PathBuf::from(r"C:\Riot Games\Riot Client\RiotClientServices.exe");
+    if riot.exists() {
+        insert(&mut map, "valorant", riot.to_string_lossy().into_owned(), Some("--launch-product=valorant --launch-patchline=live".into()));
+        insert(&mut map, "riot client", riot.to_string_lossy().into_owned(), None);
+    }
+    for (name, p) in [
+        ("among us", r"E:\Games\Among Us\Among Us.exe"),
+        ("big walk", r"E:\Games\Big Walk\Big Walk.exe"),
+        ("nfc command deck", r"C:\Users\Gourav\Documents\GitHub\NFC-Command-Deck\app\NFC_Command_Deck.exe"),
+    ] {
+        if Path::new(p).exists() {
+            insert(&mut map, name, p.to_string(), None);
+        }
+    }
+
+    insert(&mut map, "terminal", "wt.exe".into(), None);
+    insert(&mut map, "powershell", "powershell.exe".into(), None);
+    insert(&mut map, "explorer", "explorer.exe".into(), None);
+    insert(&mut map, "files", "explorer.exe".into(), None);
+    insert(&mut map, "downloads", "explorer.exe".into(), Some(PathBuf::from(&user_prof).join("Downloads").to_string_lossy().into_owned()));
+    insert(&mut map, "documents", "explorer.exe".into(), Some(PathBuf::from(&user_prof).join("Documents").to_string_lossy().into_owned()));
+    insert(&mut map, "notepad", "notepad.exe".into(), None);
+    insert(&mut map, "calculator", "calc.exe".into(), None);
+    insert(&mut map, "calc", "calc.exe".into(), None);
+    insert(&mut map, "task manager", "taskmgr.exe".into(), None);
+    insert(&mut map, "taskmgr", "taskmgr.exe".into(), None);
+    insert(&mut map, "settings", "ms-settings:".into(), None);
+    insert(&mut map, "screenshot", "ms-screenclip:".into(), None);
+    insert(&mut map, "home assistant", "http://192.168.1.50:8123".into(), None);
+    insert(&mut map, "camera feed", "http://192.168.1.50:8123/camera-feed".into(), None);
+
+    collect_steam_games(&mut map);
+    map
+}
+
+fn find_start_app(query: &str) -> Option<(String, String)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let script = r#"
+Get-StartApps | ForEach-Object {
+    "$($_.Name)`t$($_.AppID)"
+}
+"#;
+    let out = run_ps(script).ok()?;
+    let mut best: Option<(usize, String, String)> = None;
+    for line in out.lines() {
+        if let Some((name, appid)) = line.split_once('\t') {
+            let nl = name.trim().to_ascii_lowercase();
+            if nl == q {
+                return Some((name.trim().to_string(), appid.trim().to_string()));
+            }
+            if nl.contains(&q) && !nl.contains("uninstall") && !nl.contains("help") && !nl.contains("manual") {
+                let score = nl.len();
+                if best.as_ref().map_or(true, |(bs, _, _)| score < *bs) {
+                    best = Some((score, name.trim().to_string(), appid.trim().to_string()));
+                }
+            }
+        }
+    }
+    best.map(|(_, n, id)| (n, id))
+}
+
+fn launch_start_appid(appid: &str) -> Result<(), String> {
+    if appid.starts_with("steam://") || appid.starts_with("http://") || appid.starts_with("https://") {
+        return shell_open(appid, None);
+    }
+    if Path::new(appid).exists() {
+        return shell_open(appid, None);
+    }
+    shell_open("explorer.exe", Some(&format!("shell:AppsFolder\\{}", appid)))
+}
+
+const CORE_AUDIO_PS_HEADER: &str = r#"
+Add-Type -Language CSharp -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class AtlasAudio {
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator {}
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator {
+        int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IMMDeviceCollection ppDevices);
+        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+    }
+    [Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection {
+        int GetCount(out uint pcDevices);
+        int Item(uint nDevice, out IMMDevice ppDevice);
+    }
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice {
+        int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        int OpenPropertyStore(uint stgmAccess, out IntPtr ppProperties);
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+    }
+    [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume {
+        int RegisterControlChangeNotify(IntPtr pNotify);
+        int UnregisterControlChangeNotify(IntPtr pNotify);
+        int GetChannelCount(out uint pnChannelCount);
+        int SetMasterVolumeLevel(float fLevelDB, Guid pguidEventContext);
+        int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
+        int GetMasterVolumeLevel(out float pfLevelDB);
+        int GetMasterVolumeLevelScalar(out float pfLevel);
+        int SetChannelVolumeLevel(uint nChannel, float fLevelDB, Guid pguidEventContext);
+        int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, Guid pguidEventContext);
+        int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+        int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+        int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, Guid pguidEventContext);
+        int GetMute(out bool pbMute);
+    }
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClient {}
+    [Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig {
+        int GetMixFormat(string a, IntPtr b);
+        int GetDeviceFormat(string a, int b, IntPtr c);
+        int ResetDeviceFormat(string a);
+        int SetDeviceFormat(string a, IntPtr b, IntPtr c);
+        int GetProcessingPeriod(string a, int b, IntPtr c, IntPtr d);
+        int SetProcessingPeriod(string a, IntPtr b);
+        int GetShareMode(string a, IntPtr b);
+        int SetShareMode(string a, IntPtr b);
+        int GetPropertyValue(string a, int b, IntPtr c, IntPtr d);
+        int SetPropertyValue(string a, int b, IntPtr c, IntPtr d);
+        int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string wszDeviceId, int eRole);
+        int SetEndpointVisibility(string a, int b);
+    }
+    static IAudioEndpointVolume GetVol() {
+        var en = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+        IMMDevice def; en.GetDefaultAudioEndpoint(0, 1, out def);
+        Guid iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+        object o; def.Activate(ref iid, 1, IntPtr.Zero, out o);
+        return (IAudioEndpointVolume)o;
+    }
+    public static string GetDefaultId() {
+        var en = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+        IMMDevice def; en.GetDefaultAudioEndpoint(0, 1, out def);
+        string id; def.GetId(out id);
+        return id;
+    }
+    public static void SetDefault(string id) {
+        var pc = (IPolicyConfig)(new PolicyConfigClient());
+        pc.SetDefaultEndpoint(id, 0);
+        pc.SetDefaultEndpoint(id, 1);
+        pc.SetDefaultEndpoint(id, 2);
+    }
+    public static int GetVolumePct() {
+        float lvl; GetVol().GetMasterVolumeLevelScalar(out lvl);
+        return (int)Math.Round(lvl * 100.0f);
+    }
+    public static bool GetMute() {
+        bool m; GetVol().GetMute(out m); return m;
+    }
+    public static void SetVolumePct(int pct) {
+        float f = Math.Max(0.0f, Math.Min(1.0f, pct / 100.0f));
+        GetVol().SetMasterVolumeLevelScalar(f, Guid.Empty);
+    }
+    public static void SetMute(bool m) {
+        GetVol().SetMute(m, Guid.Empty);
+    }
+}
+"@
+"#;
+
+fn audio_status() -> Value {
+    let script = format!(
+        r#"{}
+$defId = [AtlasAudio]::GetDefaultId().ToLower()
+$vol = [AtlasAudio]::GetVolumePct()
+$muted = [AtlasAudio]::GetMute()
+$devs = Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue | ForEach-Object {{
+    $mmId = ($_.InstanceId -replace '^SWD\\MMDEVAPI\\','').ToLower()
+    [PSCustomObject]@{{
+        name = $_.FriendlyName
+        id = $mmId
+        is_default = ($mmId -eq $defId)
+        type = if ($mmId -match '\{{0\.0\.1\.') {{ 'input' }} else {{ 'output' }}
+    }}
+}}
+[PSCustomObject]@{{
+    ok = $true
+    volume_pct = $vol
+    muted = $muted
+    default_id = $defId
+    devices = @($devs)
+}} | ConvertTo-Json -Depth 4 -Compress
+"#,
+        CORE_AUDIO_PS_HEADER
+    );
+    match run_ps(&script).and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())) {
+        Ok(v) => v,
+        Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+fn set_audio_device(query: &str) -> Value {
+    let q = query.trim();
+    if q.is_empty() {
+        return json!({"ok": false, "error": "Specify which sound device to switch to."});
+    }
+    let script = format!(
+        r#"{}
+$q = "{}"
+$eps = Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue | Where-Object {{ $_.InstanceId -match '\\{{0\.0\.0\.' -and $_.FriendlyName -like "*$q*" }}
+if (-not $eps) {{
+    @{{ ok = $false; error = "No active playback device matching '$q'" }} | ConvertTo-Json -Compress
+}} else {{
+    $chosen = $eps | Select-Object -First 1
+    $mmId = $chosen.InstanceId -replace '^SWD\\MMDEVAPI\\',''
+    [AtlasAudio]::SetDefault($mmId)
+    @{{ ok = $true; switched_to = $chosen.FriendlyName; id = $mmId }} | ConvertTo-Json -Compress
+}}
+"#,
+        CORE_AUDIO_PS_HEADER,
+        q.replace('"', "")
+    );
+    match run_ps(&script).and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())) {
+        Ok(v) => v,
+        Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+fn set_volume_pct(pct: i32) -> Value {
+    let clamped = pct.clamp(0, 100);
+    let script = format!(
+        r#"{}
+[AtlasAudio]::SetVolumePct({})
+[AtlasAudio]::SetMute($false)
+@{{ ok = $true; volume_pct = [AtlasAudio]::GetVolumePct(); muted = [AtlasAudio]::GetMute() }} | ConvertTo-Json -Compress
+"#,
+        CORE_AUDIO_PS_HEADER, clamped
+    );
+    match run_ps(&script).and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())) {
+        Ok(v) => v,
+        Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+fn bluetooth_status() -> Value {
+    let script = r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+$null = [Windows.Devices.Radios.Radio, Windows.System.Devices, ContentType=WindowsRuntime]
+$op = [Windows.Devices.Radios.Radio]::GetRadiosAsync()
+$radios = $asTask.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null, @($op)).GetAwaiter().GetResult()
+$bt = $radios | Where-Object { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1
+$devs = Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -notmatch 'Generic|Enumerator|Protocol|Attribute|Information|Adapter|RFCOMM|Service' } | Select-Object -ExpandProperty FriendlyName -Unique
+[PSCustomObject]@{
+    ok = $true
+    radio_state = if ($bt) { $bt.State.ToString() } else { "Unknown" }
+    devices = @($devs)
+} | ConvertTo-Json -Compress
+"#;
+    match run_ps(script).and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())) {
+        Ok(v) => v,
+        Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+fn toggle_radio(kind: &str, enable: bool) -> Value {
+    let desired = if enable { "On" } else { "Off" };
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
+$null = [Windows.Devices.Radios.Radio, Windows.System.Devices, ContentType=WindowsRuntime]
+$op = [Windows.Devices.Radios.Radio]::GetRadiosAsync()
+$radios = $asTask.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null, @($op)).GetAwaiter().GetResult()
+$r = $radios | Where-Object {{ $_.Kind -eq '{}' }} | Select-Object -First 1
+if (-not $r) {{
+    @{{ ok = $false; error = "No {} radio found" }} | ConvertTo-Json -Compress
+}} else {{
+    $op2 = $r.SetStateAsync([Windows.Devices.Radios.RadioState]::"{}")
+    $res = $asTask.MakeGenericMethod([Windows.Devices.Radios.RadioAccessStatus]).Invoke($null, @($op2)).GetAwaiter().GetResult()
+    @{{ ok = ($res.ToString() -eq 'Allowed'); kind = "{}"; state = "{}"; status = $res.ToString() }} | ConvertTo-Json -Compress
+}}
+"#,
+        kind, kind, desired, kind, desired
+    );
+    match run_ps(&script).and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())) {
+        Ok(v) => v,
+        Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+fn wifi_status() -> Value {
+    let wlan_raw = Command::new("netsh")
+        .args(["wlan", "show", "interfaces"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let prof_raw = Command::new("netsh")
+        .args(["wlan", "show", "profiles"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    let mut state = String::from("disconnected");
+    let mut ssid = String::new();
+    let mut signal = String::new();
+    for line in wlan_raw.lines() {
+        let t = line.trim();
+        if let Some((k, v)) = t.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "state" {
+                state = val.to_string();
+            } else if kl == "ssid" && !val.is_empty() {
+                ssid = val.to_string();
+            } else if kl == "signal" {
+                signal = val.to_string();
+            }
+        }
+    }
+    let profiles: Vec<String> = prof_raw
+        .lines()
+        .filter_map(|l| l.split_once("All User Profile").and_then(|(_, r)| r.split_once(':')).map(|(_, n)| n.trim().to_string()))
+        .collect();
+
+    let adapters = run_ps("Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | Select-Object Name, InterfaceDescription, LinkSpeed | ConvertTo-Json -Compress")
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or(json!([]));
+
+    json!({
+        "ok": true,
+        "wifi_state": state,
+        "wifi_ssid": ssid,
+        "wifi_signal": signal,
+        "saved_profiles": profiles,
+        "active_adapters": adapters,
+    })
+}
+
+fn hid_status() -> Value {
+    let script = r#"
+$hid = Get-PnpDevice -Class HIDClass,Keyboard,Mouse,XboxComposite,Ports -Status OK -ErrorAction SilentlyContinue |
+    Where-Object { $_.FriendlyName -notmatch '^Microsoft Input Configuration' } |
+    Select-Object Class, FriendlyName, InstanceId |
+    Select-Object -First 30
+@($hid) | ConvertTo-Json -Compress
+"#;
+    match run_ps(script).and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string())) {
+        Ok(arr) => json!({"ok": true, "devices": arr}),
+        Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+#[derive(Clone)]
+struct WinInfo {
+    hwnd: isize,
+    title: String,
+    exe: String,
+    topmost: bool,
+}
+
+unsafe extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut title_buf = [0u16; 256];
+    let n = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+    if n <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&title_buf[..n as usize]).trim().to_string();
+    if title.is_empty() || title == "Program Manager" {
+        return 1;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    let mut exe = String::new();
+    if pid != 0 {
+        let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !hp.is_null() {
+            let mut pbuf = [0u16; 512];
+            let mut plen = pbuf.len() as u32;
+            if QueryFullProcessImageNameW(hp, 0, pbuf.as_mut_ptr(), &mut plen) != 0 {
+                let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                if let Some(base) = Path::new(&full).file_name().and_then(|s| s.to_str()) {
+                    exe = base.to_string();
+                }
+            }
+            windows_sys::Win32::Foundation::CloseHandle(hp);
+        }
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let topmost = (ex & WS_EX_TOPMOST) != 0;
+    let list = &mut *(lparam as *mut Vec<WinInfo>);
+    list.push(WinInfo {
+        hwnd: hwnd as isize,
+        title,
+        exe,
+        topmost,
+    });
+    1
+}
+
+fn enumerate_visible_windows() -> Vec<WinInfo> {
+    let mut list: Vec<WinInfo> = Vec::new();
+    unsafe {
+        EnumWindows(Some(enum_win_cb), &mut list as *mut Vec<WinInfo> as LPARAM);
+    }
+    list
+}
+
+fn find_target_hwnd(target: &str) -> Option<WinInfo> {
+    let t = target.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "foreground" || t == "active" || t == "current" || t == "this" {
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            let wins = enumerate_visible_windows();
+            if let Some(w) = wins.into_iter().find(|w| w.hwnd == fg as isize) {
+                return Some(w);
+            }
+            return Some(WinInfo {
+                hwnd: fg as isize,
+                title: "Active Window".into(),
+                exe: String::new(),
+                topmost: false,
+            });
+        }
+    }
+    let wins = enumerate_visible_windows();
+    wins.into_iter().find(|w| {
+        w.title.to_ascii_lowercase().contains(&t) || w.exe.to_ascii_lowercase().contains(&t)
+    })
+}
+
+fn set_window_opacity(target: &str, percent: u8) -> Value {
+    let pct = percent.clamp(15, 100);
+    let Some(w) = find_target_hwnd(target) else {
+        return json!({"ok": false, "error": format!("No visible window matching '{}'", target)});
+    };
+    let hwnd = w.hwnd as HWND;
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if pct >= 100 {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as i32));
+        } else {
+            let alpha = ((pct as f32 / 100.0) * 255.0).round() as u8;
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as i32));
+            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        }
+    }
+    json!({"ok": true, "window": w.title, "exe": w.exe, "opacity_pct": pct})
+}
+
+fn set_system_transparency(enable: bool) -> Value {
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let val_name = to_wide("EnableTransparency");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+    if status != 0 {
+        return json!({"ok": false, "error": format!("RegOpenKeyExW error {}", status)});
+    }
+    let dword: u32 = if enable { 1 } else { 0 };
+    let rc = unsafe {
+        RegSetValueExW(
+            hkey,
+            val_name.as_ptr(),
+            0,
+            REG_DWORD,
+            &dword as *const u32 as *const u8,
+            4,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    let theme_msg = to_wide("ImmersiveColorSet");
+    unsafe {
+        PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, theme_msg.as_ptr() as LPARAM);
+    }
+    json!({"ok": rc == 0, "system_transparency": enable})
+}
+
+pub fn get_telemetry_snapshot(atlas_running: bool, mic_name: &str, last_backend: &str) -> Value {
+    let mut cache = telemetry_lock().lock().unwrap();
+
+    // Update CPU delta via Win32 GetSystemTimes
+    let mut ft_idle = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut ft_kernel = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut ft_user = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    if unsafe { GetSystemTimes(&mut ft_idle, &mut ft_kernel, &mut ft_user) } != 0 {
+        let idle = filetime_to_u64(&ft_idle);
+        let kernel = filetime_to_u64(&ft_kernel);
+        let user = filetime_to_u64(&ft_user);
+        if cache.prev_kernel != 0 {
+            let d_idle = idle.saturating_sub(cache.prev_idle);
+            let d_total = kernel.saturating_sub(cache.prev_kernel) + user.saturating_sub(cache.prev_user);
+            if d_total > 0 && d_total >= d_idle {
+                cache.last_cpu_pct = (((d_total - d_idle) * 100) / d_total) as i64;
+            }
+        }
+        cache.prev_idle = idle;
+        cache.prev_kernel = kernel;
+        cache.prev_user = user;
+    }
+
+    // Refresh GPU stats at most every 8 seconds (zero spawn overhead on bursts)
+    let need_gpu = cache
+        .last_gpu_fetch
+        .map_or(true, |t| t.elapsed() >= Duration::from_secs(8));
+    if need_gpu {
+        cache.last_gpu_fetch = Some(Instant::now());
+        if let Ok(out) = Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=power.draw,temperature.gpu,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let parts: Vec<&str> = s.trim().split(',').map(|x| x.trim()).collect();
+                if parts.len() >= 3 {
+                    cache.gpu_power_w = parts[0].parse().unwrap_or(cache.gpu_power_w);
+                    cache.gpu_temp_c = parts[1].parse().unwrap_or(cache.gpu_temp_c);
+                    cache.gpu_usage = parts[2].parse().unwrap_or(cache.gpu_usage);
+                }
+            }
+        }
+    }
+
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let mem_ok = unsafe { GlobalMemoryStatusEx(&mut mem) } != 0;
+    let total_gb = if mem_ok { mem.ullTotalPhys as f64 / 1073741824.0 } else { 0.0 };
+    let free_gb = if mem_ok { mem.ullAvailPhys as f64 / 1073741824.0 } else { 0.0 };
+    let used_gb = (total_gb - free_gb).max(0.0);
+    let ram_pct = if mem_ok { mem.dwMemoryLoad } else { 0 };
+
+    let up_sec = unsafe { GetTickCount64() } / 1000;
+    let days = up_sec / 86400;
+    let hours = (up_sec % 86400) / 3600;
+    let mins = (up_sec % 3600) / 60;
+    let uptime = if days > 0 {
+        format!("{}d {}h {}m", days, hours, mins)
+    } else {
+        format!("{}h {}m", hours, mins)
+    };
+
+    json!({
+        "ok": true,
+        "online": true,
+        "assistant": "Atlas",
+        "wake_word": "Arise Atlas",
+        "engine": "rust-vosk",
+        "host": "Gourav-PC",
+        "cpu_usage": cache.last_cpu_pct,
+        "ram_usage": ram_pct,
+        "ram_used_gb": (used_gb * 100.0).round() / 100.0,
+        "ram_free_gb": (free_gb * 100.0).round() / 100.0,
+        "ram_total_gb": (total_gb * 100.0).round() / 100.0,
+        "gpu_power_w": (cache.gpu_power_w * 10.0).round() / 10.0,
+        "gpu_temp_c": (cache.gpu_temp_c * 10.0).round() / 10.0,
+        "gpu_usage": cache.gpu_usage,
+        "atlas_voice": atlas_running,
+        "last_backend": last_backend,
+        "mic": mic_name,
+        "uptime": uptime,
+    })
+}
+
+pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>) -> Value {
+    let act = action.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    let tgt = target.unwrap_or("").trim();
+    let val = value.unwrap_or("").trim();
+
+    match act.as_str() {
+        "list_apps" => {
+            let curated = collect_curated_apps();
+            let mut names: Vec<String> = curated.keys().cloned().collect();
+            if let Ok(out) = run_ps("Get-StartApps | Select-Object -ExpandProperty Name") {
+                for line in out.lines().take(50) {
+                    let s = line.trim();
+                    if !s.is_empty() && !s.to_ascii_lowercase().contains("uninstall") {
+                        names.push(s.to_string());
+                    }
+                }
+            }
+            names.truncate(65);
+            json!({"ok": true, "apps_and_games": names})
+        }
+        "open_app" => {
+            if tgt.is_empty() {
+                return json!({"ok": false, "error": "Specify which app or game to open."});
+            }
+            let norm = tgt.to_ascii_lowercase();
+            let curated = collect_curated_apps();
+            if let Some((exe, args)) = curated.get(&norm) {
+                return match shell_open(exe, args.as_deref()) {
+                    Ok(()) => json!({"ok": true, "action": "open_app", "launched": tgt}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                };
+            }
+            if let Some((name, (exe, args))) = curated.iter().find(|(k, _)| k.contains(&norm)) {
+                return match shell_open(exe, args.as_deref()) {
+                    Ok(()) => json!({"ok": true, "action": "open_app", "launched": name}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                };
+            }
+            if let Some((name, appid)) = find_start_app(tgt) {
+                return match launch_start_appid(&appid) {
+                    Ok(()) => json!({"ok": true, "action": "open_app", "launched": name}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                };
+            }
+            json!({"ok": false, "error": format!("No installed game or app matching '{}' found.", tgt)})
+        }
+        "close_app" => {
+            // Strictly non-game utility allowlist (User rule: NEVER close games!)
+            let norm = tgt.to_ascii_lowercase().replace(['-', ' '], "_");
+            let img = match norm.as_str() {
+                "brave" | "browser" => Some("brave.exe"),
+                "chrome" | "google_chrome" => Some("chrome.exe"),
+                "discord" => Some("Discord.exe"),
+                "spotify" => Some("Spotify.exe"),
+                "vlc" => Some("vlc.exe"),
+                "notepad" => Some("notepad.exe"),
+                "calculator" | "calc" => Some("CalculatorApp.exe"),
+                "paint" => Some("mspaint.exe"),
+                _ => None,
+            };
+            let Some(proc_name) = img else {
+                return json!({
+                    "ok": false,
+                    "error": format!("Refused closing '{}': closing games and protected processes is not allowed.", tgt)
+                });
+            };
+            match Command::new("taskkill")
+                .args(["/IM", proc_name, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(o) if o.status.success() => json!({"ok": true, "closed": proc_name}),
+                Ok(o) => json!({"ok": false, "error": String::from_utf8_lossy(&o.stderr).trim().to_string()}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "open_url" => {
+            if !(tgt.starts_with("https://") || tgt.starts_with("http://")) {
+                return json!({"ok": false, "error": "Only http:// or https:// URLs are allowed."});
+            }
+            match shell_open(tgt, None) {
+                Ok(()) => json!({"ok": true, "action": "open_url", "url": tgt}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "web_search" | "google_search" => {
+            if tgt.is_empty() {
+                return json!({"ok": false, "error": "Empty search query."});
+            }
+            let url = format!("https://www.google.com/search?q={}", url_encode(tgt));
+            match shell_open(&url, None) {
+                Ok(()) => json!({"ok": true, "action": "web_search", "query": tgt}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "youtube_search" => {
+            if tgt.is_empty() {
+                return json!({"ok": false, "error": "Empty YouTube query."});
+            }
+            let url = format!("https://www.youtube.com/results?search_query={}", url_encode(tgt));
+            match shell_open(&url, None) {
+                Ok(()) => json!({"ok": true, "action": "youtube_search", "query": tgt}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "audio_status" | "list_audio_devices" => audio_status(),
+        "set_audio_device" | "switch_audio_device" => {
+            let dev = if !tgt.is_empty() { tgt } else { val };
+            set_audio_device(dev)
+        }
+        "set_volume" => {
+            let num_str = if !val.is_empty() { val } else { tgt };
+            let pct: i32 = num_str.trim_end_matches('%').trim().parse().unwrap_or(-1);
+            if !(0..=100).contains(&pct) {
+                return json!({"ok": false, "error": "Specify volume percentage from 0 to 100."});
+            }
+            set_volume_pct(pct)
+        }
+        "volume_mute" | "mute" | "unmute" => {
+            tap_vk(VK_VOLUME_MUTE, 1);
+            json!({"ok": true, "action": "volume_mute"})
+        }
+        "volume_up" => {
+            let steps: usize = if !val.is_empty() { val } else { tgt }.parse().unwrap_or(5).clamp(1, 15);
+            tap_vk(VK_VOLUME_UP, steps);
+            json!({"ok": true, "action": "volume_up", "steps": steps})
+        }
+        "volume_down" => {
+            let steps: usize = if !val.is_empty() { val } else { tgt }.parse().unwrap_or(5).clamp(1, 15);
+            tap_vk(VK_VOLUME_DOWN, steps);
+            json!({"ok": true, "action": "volume_down", "steps": steps})
+        }
+        "media_play_pause" | "play_pause" => {
+            tap_vk(VK_MEDIA_PLAY_PAUSE, 1);
+            json!({"ok": true, "action": "media_play_pause"})
+        }
+        "media_next" | "next_track" => {
+            tap_vk(VK_MEDIA_NEXT_TRACK, 1);
+            json!({"ok": true, "action": "media_next"})
+        }
+        "media_prev" | "previous_track" => {
+            tap_vk(VK_MEDIA_PREV_TRACK, 1);
+            json!({"ok": true, "action": "media_prev"})
+        }
+        "media_stop" => {
+            tap_vk(VK_MEDIA_STOP, 1);
+            json!({"ok": true, "action": "media_stop"})
+        }
+        "bluetooth_status" => bluetooth_status(),
+        "bluetooth_on" | "bluetooth_enable" => toggle_radio("Bluetooth", true),
+        "bluetooth_off" | "bluetooth_disable" => toggle_radio("Bluetooth", false),
+        "wifi_status" => wifi_status(),
+        "wifi_on" | "wifi_enable" => toggle_radio("WiFi", true),
+        "wifi_off" | "wifi_disable" => toggle_radio("WiFi", false),
+        "wifi_connect" => {
+            let ssid = if !tgt.is_empty() { tgt } else { val };
+            if ssid.is_empty() {
+                return json!({"ok": false, "error": "Specify saved Wi-Fi SSID."});
+            }
+            match Command::new("netsh")
+                .args(["wlan", "connect", &format!("name={}", ssid)])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(o) => json!({"ok": o.status.success(), "output": String::from_utf8_lossy(&o.stdout).trim()}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "wifi_disconnect" => {
+            match Command::new("netsh")
+                .args(["wlan", "disconnect"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(o) => json!({"ok": o.status.success(), "output": String::from_utf8_lossy(&o.stdout).trim()}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+        "hid_status" | "usb_devices" => hid_status(),
+        "list_windows" => {
+            let list: Vec<Value> = enumerate_visible_windows()
+                .into_iter()
+                .take(25)
+                .map(|w| json!({"title": w.title, "exe": w.exe, "topmost": w.topmost}))
+                .collect();
+            json!({"ok": true, "windows": list})
+        }
+        "set_window_transparency" => {
+            let pct: u8 = if !val.is_empty() { val } else { "75" }
+                .trim_end_matches('%')
+                .trim()
+                .parse()
+                .unwrap_or(75);
+            set_window_opacity(if tgt.is_empty() { "foreground" } else { tgt }, pct)
+        }
+        "system_transparency" => {
+            let on = !matches!(val.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "disable");
+            set_system_transparency(on)
+        }
+        "pin_window" | "always_on_top" => {
+            let Some(w) = find_target_hwnd(tgt) else {
+                return json!({"ok": false, "error": format!("No window matching '{}'", tgt)});
+            };
+            let enable = !matches!(val.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "unpin");
+            unsafe {
+                SetWindowPos(
+                    w.hwnd as HWND,
+                    if enable { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            json!({"ok": true, "window": w.title, "always_on_top": enable})
+        }
+        "focus_window" => {
+            let Some(w) = find_target_hwnd(tgt) else {
+                return json!({"ok": false, "error": format!("No window matching '{}'", tgt)});
+            };
+            unsafe {
+                ShowWindow(w.hwnd as HWND, SW_RESTORE);
+                SetForegroundWindow(w.hwnd as HWND);
+            }
+            json!({"ok": true, "focused": w.title})
+        }
+        "minimize_window" => {
+            let Some(w) = find_target_hwnd(tgt) else {
+                return json!({"ok": false, "error": format!("No window matching '{}'", tgt)});
+            };
+            unsafe { ShowWindow(w.hwnd as HWND, SW_MINIMIZE) };
+            json!({"ok": true, "minimized": w.title})
+        }
+        "maximize_window" => {
+            let Some(w) = find_target_hwnd(tgt) else {
+                return json!({"ok": false, "error": format!("No window matching '{}'", tgt)});
+            };
+            unsafe { ShowWindow(w.hwnd as HWND, SW_MAXIMIZE) };
+            json!({"ok": true, "maximized": w.title})
+        }
+        "show_desktop" | "minimize_all" => {
+            tap_win_combo(b'D');
+            json!({"ok": true, "action": "show_desktop"})
+        }
+        "lock_screen" | "lock_pc" | "lock" => {
+            let ok = unsafe { LockWorkStation() } != 0;
+            json!({"ok": ok, "action": "lock_screen"})
+        }
+        "screen_off" | "monitor_off" | "display_off" => {
+            unsafe {
+                PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2);
+            }
+            json!({"ok": true, "action": "screen_off"})
+        }
+        "shutdown" => {
+            let _ = Command::new("shutdown.exe")
+                .args(["/s", "/t", "30", "/c", "Atlas scheduled PC shutdown in 30 seconds."])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            json!({"ok": true, "action": "shutdown", "delay_seconds": 30})
+        }
+        "restart" => {
+            let _ = Command::new("shutdown.exe")
+                .args(["/r", "/t", "30", "/c", "Atlas scheduled PC restart in 30 seconds."])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            json!({"ok": true, "action": "restart", "delay_seconds": 30})
+        }
+        "cancel_shutdown" | "abort_shutdown" => {
+            let ok = Command::new("shutdown.exe")
+                .args(["/a"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            json!({"ok": ok, "action": "cancel_shutdown"})
+        }
+        "pc_stats" | "system_stats" => {
+            let mut base = get_telemetry_snapshot(true, "", "");
+            if let Ok(disks_json) = run_ps("Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -ne $null } | Select-Object Name, @{n='free_gb';e={[math]::Round($_.Free/1GB,1)}}, @{n='used_gb';e={[math]::Round($_.Used/1GB,1)}} | ConvertTo-Json -Compress") {
+                if let Ok(dv) = serde_json::from_str::<Value>(&disks_json) {
+                    base["disks"] = dv;
+                }
+            }
+            base
+        }
+        _ => json!({"ok": false, "error": format!("Unsupported pc_control action '{}'", action)}),
+    }
+}

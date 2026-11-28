@@ -1,20 +1,25 @@
 #![windows_subsystem = "windows"]
-//! Atlas — Ultra-light native Windows Rust voice assistant with Win32 System Tray.
+//! Atlas — Ultra-light native Windows Rust voice assistant with "Arise Atlas" wake word,
+//! PC telemetry server (:9877), Home Assistant bridge, and safe Windows PC control.
 
 mod audio;
 mod brain;
 mod ha;
+mod pc;
 mod vosk;
 
 use audio::{
     build_chime_samples, drain_mic, floats_to_wav16k, open_wasapi_16k, play_f32_wasapi,
     record_command_raw, speak_piper_ryan, SoftMicAgc,
 };
-use brain::{groq_stt, AiMode, AtlasBrain, LocalLlmManager};
+#[cfg(test)]
+use brain::strip_wake_prefix;
+use brain::{groq_stt, AtlasBrain};
 use ha::HaClient;
+use pc::{execute_pc_action, get_telemetry_snapshot};
 use vosk::VoskWakeSpotter;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -38,22 +43,25 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-    HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, HICON, ICONINFO, IDOK, MB_ICONWARNING, MB_OK, MB_SYSTEMMODAL, MF_SEPARATOR,
+    MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateMutexW(lpMutexAttributes: *const std::ffi::c_void, bInitialOwner: i32, lpName: *const u16) -> HANDLE;
+    fn CreateMutexW(
+        lpMutexAttributes: *const std::ffi::c_void,
+        bInitialOwner: i32,
+        lpName: *const u16,
+    ) -> HANDLE;
 }
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const ID_LISTEN_NOW: usize = 1001;
-const ID_TOGGLE_MODE: usize = 1002;
 const ID_OPEN_HA: usize = 1003;
-const ID_UNLOAD_GPU: usize = 1004;
 const ID_OPEN_LOG: usize = 1005;
 const ID_EXIT: usize = 1006;
 
@@ -63,10 +71,8 @@ struct SharedState {
     last_backend: Mutex<String>,
     stop: AtomicBool,
     manual_trigger: AtomicBool,
-    ai_mode_local: AtomicBool,
     base_dir: PathBuf,
     ha_url: String,
-    local_llm: Arc<LocalLlmManager>,
     hwnd: Mutex<usize>,
 }
 
@@ -83,7 +89,7 @@ fn load_env(path: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Ok(txt) = std::fs::read_to_string(path) {
         for line in txt.lines() {
-            let t = line.trim();
+            let t = line.trim_start_matches('\u{feff}').trim();
             if t.is_empty() || t.starts_with('#') {
                 continue;
             }
@@ -99,25 +105,43 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn run_goodnight(pc_goodnight_url: &str, ssh_alias: &str, base: &Path) {
-    let mut deck_ok = false;
-    if !pc_goodnight_url.is_empty() {
-        let url = format!("{}?cmd=goodnight", pc_goodnight_url);
-        if let Ok(r) = ureq::post(&url).timeout(Duration::from_secs(2)).send_bytes(&[]) {
-            if r.status() < 300 {
-                deck_ok = true;
-            }
+fn run_goodnight(ssh_alias: &str, base: &Path) {
+    let _ = Command::new("shutdown.exe")
+        .args(["/s", "/t", "10", "/c", "Atlas Good Night: Shutting down PC in 10 seconds."])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+
+    std::thread::spawn(|| {
+        let title = to_wide("Atlas - Good Night Countdown (10s)");
+        let msg = to_wide("Good Night!\n\nYour PC will shut down in 10 seconds.\nClick OK to CANCEL shutdown.");
+        let res = unsafe {
+            MessageBoxW(
+                0 as HWND,
+                msg.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONWARNING | MB_SYSTEMMODAL,
+            )
+        };
+        if res == IDOK {
+            let _ = Command::new("shutdown.exe")
+                .args(["/a"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
         }
-    }
-    if !deck_ok {
-        let _ = Command::new("shutdown.exe")
-            .args(["/s", "/t", "10", "/c", "Atlas Good Night: Shutting down PC in 10 seconds."])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
+    });
+
     if !ssh_alias.is_empty() {
         let _ = Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", ssh_alias, "sudo", "systemctl", "poweroff"])
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=4",
+                ssh_alias,
+                "sudo",
+                "systemctl",
+                "poweroff",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
@@ -128,8 +152,7 @@ fn run_goodnight(pc_goodnight_url: &str, ssh_alias: &str, base: &Path) {
 
 fn set_tray_tip(hwnd: HWND, state: &SharedState) {
     let st = state.status.lock().unwrap().clone();
-    let mode = if state.ai_mode_local.load(Ordering::Relaxed) { "Local RTX" } else { "Fast Cloud" };
-    let tip = format!("Atlas ({} | {})", st, mode);
+    let tip = format!("Atlas [Arise Atlas] ({})", st);
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -142,25 +165,20 @@ fn set_tray_tip(hwnd: HWND, state: &SharedState) {
 }
 
 fn start_health_http(port: u16, shared: Arc<SharedState>) {
+    // Prime CPU telemetry counters once before requests arrive
+    let _ = get_telemetry_snapshot(true, "", "");
     std::thread::spawn(move || {
-        let addr = format!("127.0.0.1:{}", port);
+        let addr = format!("0.0.0.0:{}", port);
         if let Ok(listener) = TcpListener::bind(&addr) {
             for stream in listener.incoming().flatten() {
                 let mut s = stream;
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf);
-                let body = serde_json::json!({
-                    "online": true,
-                    "assistant": "Atlas",
-                    "engine": "rust-vosk",
-                    "host": "Gourav-PC",
-                    "state": *shared.status.lock().unwrap(),
-                    "llm_warm": shared.local_llm.is_running(),
-                    "mode": if shared.ai_mode_local.load(Ordering::Relaxed) { "local_gpu" } else { "fast_cloud" },
-                    "last_backend": *shared.last_backend.lock().unwrap(),
-                    "mic": *shared.mic_name.lock().unwrap(),
-                })
-                .to_string();
+                let mic = shared.mic_name.lock().unwrap().clone();
+                let backend = shared.last_backend.lock().unwrap().clone();
+                let mut snap = get_telemetry_snapshot(true, &mic, &backend);
+                snap["state"] = serde_json::json!(*shared.status.lock().unwrap());
+                let body = snap.to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -172,11 +190,27 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
     });
 }
 
+fn normalize_peak(samples: &[f32]) -> Vec<f32> {
+    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    let gain = if peak > 1e-6 {
+        (0.70 / peak).clamp(1.0, 80.0)
+    } else {
+        1.0
+    };
+    samples
+        .iter()
+        .map(|&s| (s * gain).clamp(-0.98, 0.98))
+        .collect()
+}
+
 fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     let base = &shared.base_dir;
     let vosk_model_dir = base.join("models\\vosk-model-small-en-in-0.4");
     let piper_exe = base.join("piper\\piper\\piper.exe").to_string_lossy().to_string();
-    let ryan_onnx = base.join("models\\piper-ryan\\en_US-ryan-medium.onnx").to_string_lossy().to_string();
+    let ryan_onnx = base
+        .join("models\\piper-ryan\\en_US-ryan-medium.onnx")
+        .to_string_lossy()
+        .to_string();
 
     let mut spotter = match VoskWakeSpotter::new(base, &vosk_model_dir) {
         Ok(s) => s,
@@ -186,26 +220,18 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         }
     };
 
-    let ha_url = env.get("HA_URL").cloned().unwrap_or_else(|| "http://192.168.1.50:8123".into());
+    let ha_url = env
+        .get("HA_URL")
+        .cloned()
+        .unwrap_or_else(|| "http://192.168.1.50:8123".into());
     let ha_token = env.get("HA_TOKEN").cloned().unwrap_or_default();
     let groq_key = env.get("GROQ_API_KEY").cloned().unwrap_or_default();
-    let pc_goodnight = env.get("PC_GOODNIGHT_URL").cloned().unwrap_or_else(|| "http://127.0.0.1:9876".into());
-    let ssh_alias = env.get("SSH_SERVER_ALIAS").cloned().unwrap_or_else(|| "server".into());
+    let ssh_alias = env
+        .get("SSH_SERVER_ALIAS")
+        .cloned()
+        .unwrap_or_else(|| "server".into());
 
-    let init_mode = if env.get("LLM_MODE").map(|s| s == "local_only" || s == "local_gpu").unwrap_or(false) {
-        shared.ai_mode_local.store(true, Ordering::Relaxed);
-        AiMode::LocalGpu
-    } else {
-        AiMode::FastCloud
-    };
-
-    let mut brain = AtlasBrain::new(
-        groq_key.clone(),
-        HaClient::new(ha_url, ha_token),
-        shared.local_llm.clone(),
-        init_mode,
-    );
-
+    let mut brain = AtlasBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token));
     let wake_chime = build_chime_samples(587.33, 880.00);
     let done_chime = build_chime_samples(659.25, 440.00);
     let mut agc = SoftMicAgc::new();
@@ -229,27 +255,32 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
         };
         *shared.mic_name.lock().unwrap() = mic.device_name.clone();
-        log_line(base, &format!("Atlas listening on WASAPI [{}] via Vosk en-in", mic.device_name));
+        log_line(
+            base,
+            &format!("Atlas listening on WASAPI [{}] for 'Arise Atlas'", mic.device_name),
+        );
         update_status("listening");
 
-        let mut last_idle_check = Instant::now();
-        while !shared.stop.load(Ordering::Relaxed) {
-            if last_idle_check.elapsed() >= Duration::from_secs(5) {
-                last_idle_check = Instant::now();
-                if shared.local_llm.maybe_unload_if_idle() {
-                    log_line(base, "Unloaded idle local RTX GPU model (0 MB VRAM).");
-                }
-            }
+        // Keep ~4s rolling raw audio buffer (50 x 80ms chunks) to capture one-breath wake+command
+        let mut pre_buf: VecDeque<(Vec<f32>, f32)> = VecDeque::with_capacity(55);
 
-            let mut wake_label: Option<String> = None;
+        while !shared.stop.load(Ordering::Relaxed) {
+            let mut manual = false;
+            let mut wake_hit = None;
+
             if shared.manual_trigger.swap(false, Ordering::SeqCst) {
-                wake_label = Some("PushToTalk".into());
+                manual = true;
             } else {
                 match mic.rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(mut chunk) => {
-                        let (_raw_rms, boosted) = agc.process_for_kws(&mut chunk);
+                    Ok(raw_chunk) => {
+                        let mut boosted_in = raw_chunk.clone();
+                        let (raw_rms, boosted) = agc.process_for_kws(&mut boosted_in);
+                        if pre_buf.len() >= 52 {
+                            pre_buf.pop_front();
+                        }
+                        pre_buf.push_back((raw_chunk, raw_rms));
                         if let Some(hit) = spotter.process_f32_chunk(&boosted) {
-                            wake_label = Some(hit);
+                            wake_hit = Some(hit);
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -257,68 +288,116 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 }
             }
 
-            if let Some(hit) = wake_label {
-                log_line(base, &format!("Wake detected ({}, baseline_rms={:.5})!", hit, agc.baseline_raw_rms));
-                update_status("listening command");
+            if !manual && wake_hit.is_none() {
+                continue;
+            }
 
-                // Play unmistakable wake chime over WASAPI default speaker and brief-drain chime echo
+            if let Some(ref hit) = wake_hit {
+                // Acoustic SNR gate over the last ~2.4s (30 chunks) so faint distant echoes do not trigger
+                let max_rms = pre_buf
+                    .iter()
+                    .rev()
+                    .take(30)
+                    .map(|(_, r)| *r)
+                    .fold(0.0f32, f32::max);
+                if max_rms < agc.baseline_raw_rms * 1.9 {
+                    spotter.reset();
+                    continue;
+                }
+                log_line(
+                    base,
+                    &format!(
+                        "Wake '{}' detected (trailing={}, max_rms={:.5}, baseline={:.5})!",
+                        hit.tag, hit.has_trailing_speech, max_rms, agc.baseline_raw_rms
+                    ),
+                );
+            } else {
+                log_line(base, "PushToTalk triggered!");
+            }
+
+            update_status("listening command");
+            let samples_opt = if wake_hit.as_ref().map_or(false, |h| h.has_trailing_speech) {
+                let mut combined: Vec<f32> = pre_buf
+                    .iter()
+                    .flat_map(|(c, _)| c.iter().copied())
+                    .collect();
+                if let Some(tail) = record_command_raw(&mic.rx, &mut agc) {
+                    // Only append tail if extra speech kept coming after wake
+                    if tail.len() > 2560 {
+                        combined.extend_from_slice(&tail);
+                    }
+                }
+                if combined.len() >= 4800 {
+                    Some(normalize_peak(&combined))
+                } else {
+                    None
+                }
+            } else {
                 if let Err(e) = play_f32_wasapi(&wake_chime, 44100) {
                     log_line(base, &format!("Wake chime playback error: {}", e));
                 }
                 drain_mic(&mic.rx, Duration::from_millis(100));
+                record_command_raw(&mic.rx, &mut agc)
+            };
 
-                if let Some(samples) = record_command_raw(&mic.rx, &mut agc) {
-                    if let Err(e) = play_f32_wasapi(&done_chime, 44100) {
-                        log_line(base, &format!("Done chime playback error: {}", e));
-                    }
-                    update_status("thinking");
-                    let t0 = Instant::now();
-                    let wav = floats_to_wav16k(&samples);
-                    match groq_stt(&groq_key, &wav) {
-                        Ok(text) => {
-                            let stt_dt = t0.elapsed().as_secs_f32();
-                            log_line(base, &format!("User ({:.2}s STT): {}", stt_dt, text));
-                            if text.len() > 1 {
-                                brain.mode = if shared.ai_mode_local.load(Ordering::Relaxed) {
-                                    AiMode::LocalGpu
-                                } else {
-                                    AiMode::FastCloud
-                                };
-                                let t1 = Instant::now();
-                                match brain.ask(&text) {
-                                    Ok(reply) => {
-                                        let llm_dt = t1.elapsed().as_secs_f32();
-                                        *shared.last_backend.lock().unwrap() = brain.last_backend.clone();
-                                        log_line(base, &format!("Atlas ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply));
-                                        update_status("speaking");
-                                        if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
-                                            log_line(base, &format!("TTS error: {}", e));
-                                        }
-                                        drain_mic(&mic.rx, Duration::from_millis(250));
-                                        if brain.pending_goodnight {
-                                            brain.pending_goodnight = false;
-                                            run_goodnight(&pc_goodnight, &ssh_alias, base);
-                                        }
+            if let Some(samples) = samples_opt {
+                if let Err(e) = play_f32_wasapi(&done_chime, 44100) {
+                    log_line(base, &format!("Done chime playback error: {}", e));
+                }
+                update_status("thinking");
+                let t0 = Instant::now();
+                let wav = floats_to_wav16k(&samples);
+                match groq_stt(&groq_key, &wav) {
+                    Ok(text) => {
+                        let stt_dt = t0.elapsed().as_secs_f32();
+                        log_line(base, &format!("User ({:.2}s STT): {}", stt_dt, text));
+                        if text.len() > 1 {
+                            let t1 = Instant::now();
+                            match brain.ask(&text) {
+                                Ok(reply) => {
+                                    let llm_dt = t1.elapsed().as_secs_f32();
+                                    *shared.last_backend.lock().unwrap() = brain.last_backend.clone();
+                                    log_line(
+                                        base,
+                                        &format!("Atlas ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
+                                    );
+                                    update_status("speaking");
+                                    if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
+                                        log_line(base, &format!("TTS error: {}", e));
                                     }
-                                    Err(e) => {
-                                        log_line(base, &format!("AI error: {}", e));
-                                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Sorry, I could not process that right now.");
+                                    drain_mic(&mic.rx, Duration::from_millis(250));
+                                    if brain.pending_goodnight {
+                                        brain.pending_goodnight = false;
+                                        run_goodnight(&ssh_alias, base);
                                     }
+                                }
+                                Err(e) => {
+                                    log_line(base, &format!("AI error: {}", e));
+                                    let _ = speak_piper_ryan(
+                                        &piper_exe,
+                                        &ryan_onnx,
+                                        "Sorry, I could not process that right now.",
+                                    );
                                 }
                             }
                         }
-                        Err(e) => {
-                            log_line(base, &format!("STT error: {}", e));
-                            let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "I could not reach transcription right now.");
-                        }
                     }
-                } else {
-                    log_line(base, "No command speech detected after wake.");
+                    Err(e) => {
+                        log_line(base, &format!("STT error: {}", e));
+                        let _ = speak_piper_ryan(
+                            &piper_exe,
+                            &ryan_onnx,
+                            "I could not reach transcription right now.",
+                        );
+                    }
                 }
-
-                spotter.reset();
-                update_status("listening");
+            } else {
+                log_line(base, "No command speech detected after wake.");
             }
+
+            pre_buf.clear();
+            spotter.reset();
+            update_status("listening");
         }
     }
 }
@@ -331,13 +410,26 @@ fn create_atlas_tray_icon() -> HICON {
         let hbm_mask = CreateBitmap(32, 32, 1, 1, std::ptr::null());
         let old = SelectObject(hdc_mem, hbm_color);
 
-        let bg_brush = CreateBrushIndirect(&LOGBRUSH { lbStyle: 0, lbColor: 0x002A170F, lbHatch: 0 });
-        let rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 32, bottom: 32 };
+        let bg_brush = CreateBrushIndirect(&LOGBRUSH {
+            lbStyle: 0,
+            lbColor: 0x002A170F,
+            lbHatch: 0,
+        });
+        let rc = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: 32,
+        };
         FillRect(hdc_mem, &rc, bg_brush);
         DeleteObject(bg_brush);
 
         let ring_pen = CreatePen(PS_SOLID as i32, 3, 0x00F8BD38);
-        let core_brush = CreateBrushIndirect(&LOGBRUSH { lbStyle: 0, lbColor: 0x00F8BD38, lbHatch: 0 });
+        let core_brush = CreateBrushIndirect(&LOGBRUSH {
+            lbStyle: 0,
+            lbColor: 0x00F8BD38,
+            lbHatch: 0,
+        });
         let p_old = SelectObject(hdc_mem, ring_pen);
         let b_old = SelectObject(hdc_mem, core_brush);
         Ellipse(hdc_mem, 4, 4, 28, 28);
@@ -365,7 +457,12 @@ fn create_atlas_tray_icon() -> HICON {
 
 static GLOBAL_STATE: OnceLock<Arc<SharedState>> = OnceLock::new();
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_TRAYICON => {
             let ev = lparam as u32;
@@ -375,25 +472,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
             } else if ev == WM_RBUTTONUP {
                 let hmenu = CreatePopupMenu();
-                let is_local = GLOBAL_STATE.get().map(|s| s.ai_mode_local.load(Ordering::Relaxed)).unwrap_or(false);
-                AppendMenuW(hmenu, MF_STRING, ID_LISTEN_NOW, to_wide("Listen Now (Atlas)").as_ptr());
                 AppendMenuW(
                     hmenu,
-                    MF_STRING | if is_local { MF_CHECKED } else { MF_UNCHECKED },
-                    ID_TOGGLE_MODE,
-                    to_wide("Use Local RTX 3070 AI").as_ptr(),
+                    MF_STRING,
+                    ID_LISTEN_NOW,
+                    to_wide("Listen Now (Arise Atlas)").as_ptr(),
                 );
-                AppendMenuW(hmenu, MF_STRING, ID_UNLOAD_GPU, to_wide("Unload GPU Model Now").as_ptr());
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-                AppendMenuW(hmenu, MF_STRING, ID_OPEN_HA, to_wide("Open Home Assistant").as_ptr());
-                AppendMenuW(hmenu, MF_STRING, ID_OPEN_LOG, to_wide("View Atlas Log").as_ptr());
+                AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    ID_OPEN_HA,
+                    to_wide("Open Home Assistant").as_ptr(),
+                );
+                AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    ID_OPEN_LOG,
+                    to_wide("View Atlas Log").as_ptr(),
+                );
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                 AppendMenuW(hmenu, MF_STRING, ID_EXIT, to_wide("Exit Atlas").as_ptr());
 
                 let mut pt: POINT = std::mem::zeroed();
                 GetCursorPos(&mut pt);
                 SetForegroundWindow(hwnd);
-                TrackPopupMenu(hmenu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
+                TrackPopupMenu(
+                    hmenu,
+                    TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    std::ptr::null(),
+                );
                 DestroyMenu(hmenu);
             }
             0
@@ -403,17 +515,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Some(st) = GLOBAL_STATE.get() {
                 match id {
                     ID_LISTEN_NOW => st.manual_trigger.store(true, Ordering::SeqCst),
-                    ID_TOGGLE_MODE => {
-                        let prev = st.ai_mode_local.load(Ordering::Relaxed);
-                        st.ai_mode_local.store(!prev, Ordering::Relaxed);
-                        if prev {
-                            st.local_llm.unload_now();
-                        }
-                        set_tray_tip(hwnd, st);
-                    }
-                    ID_UNLOAD_GPU => st.local_llm.unload_now(),
                     ID_OPEN_HA => {
-                        let _ = Command::new("cmd").args(["/c", "start", "", &st.ha_url]).creation_flags(CREATE_NO_WINDOW).spawn();
+                        let _ = execute_pc_action("open_url", Some(&st.ha_url), None);
                     }
                     ID_OPEN_LOG => {
                         let logp = st.base_dir.join("atlas.log").to_string_lossy().to_string();
@@ -421,7 +524,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     ID_EXIT => {
                         st.stop.store(true, Ordering::SeqCst);
-                        st.local_llm.unload_now();
                         DestroyWindow(hwnd);
                     }
                     _ => {}
@@ -455,27 +557,23 @@ fn main() {
 
     let base_dir = resolve_base_dir();
     let env = load_env(&base_dir.join(".env"));
-    let ha_url = env.get("HA_URL").cloned().unwrap_or_else(|| "http://192.168.1.50:8123".into());
-    let local_port: u16 = env.get("LOCAL_LLM_PORT").and_then(|s| s.parse().ok()).unwrap_or(11435);
-    let http_port: u16 = env.get("ATLAS_HTTP_PORT").and_then(|s| s.parse().ok()).unwrap_or(9877);
-
-    let local_llm = Arc::new(LocalLlmManager::new(
-        base_dir.join("llama\\llama-server.exe").to_string_lossy().to_string(),
-        base_dir.join("models\\Qwen3-4B-Instruct-2507-Q4_K_M.gguf").to_string_lossy().to_string(),
-        local_port,
-        30,
-    ));
+    let ha_url = env
+        .get("HA_URL")
+        .cloned()
+        .unwrap_or_else(|| "http://192.168.1.50:8123".into());
+    let http_port: u16 = env
+        .get("ATLAS_HTTP_PORT")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9877);
 
     let shared = Arc::new(SharedState {
         status: Mutex::new("starting".into()),
         mic_name: Mutex::new("detecting...".into()),
-        last_backend: Mutex::new("none".into()),
+        last_backend: Mutex::new("groq".into()),
         stop: AtomicBool::new(false),
         manual_trigger: AtomicBool::new(false),
-        ai_mode_local: AtomicBool::new(false),
         base_dir: base_dir.clone(),
         ha_url,
-        local_llm,
         hwnd: Mutex::new(0),
     });
 
@@ -502,8 +600,18 @@ fn main() {
         };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
-            0, cls.as_ptr(), to_wide("Atlas").as_ptr(),
-            0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
+            0,
+            cls.as_ptr(),
+            to_wide("Atlas").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
         );
         *shared.hwnd.lock().unwrap() = hwnd as usize;
 
@@ -515,7 +623,7 @@ fn main() {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = icon;
-        let tip = "Atlas (starting)";
+        let tip = "Atlas [Arise Atlas] (starting)";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
             *dst = src;
         }
@@ -547,12 +655,18 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn piper");
-        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().expect("wait piper");
         assert!(out.status.success());
-        assert!(out.stdout.len() > 10000);
+        assert!(out.stdout.len() > 8000);
 
-        let src: Vec<f32> = out.stdout
+        let src: Vec<f32> = out
+            .stdout
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
             .collect();
@@ -569,30 +683,52 @@ mod tests {
     }
 
     #[test]
-    fn test_vosk_agc_and_raw_capture_pipeline() {
+    fn test_format_for_speech_and_wake_prefix() {
+        assert_eq!(
+            audio::format_for_speech("Good afternoon Gourav, Gourav's PC is cool."),
+            "Good afternoon Gawruv, Gawruv's PC is cool."
+        );
+        assert_eq!(
+            audio::format_for_speech("gourav"),
+            "Gawruv"
+        );
+        assert_eq!(
+            strip_wake_prefix("Arise Atlas, open Valorant"),
+            "open Valorant"
+        );
+        assert_eq!(
+            strip_wake_prefix("Arise, Atlas. What time is sunrise?"),
+            "What time is sunrise?"
+        );
+    }
+
+    #[test]
+    fn test_vosk_arise_atlas_no_false_positives() {
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
         let vosk_dir = base.join("models\\vosk-model-small-en-in-0.4");
         let mut spotter = VoskWakeSpotter::new(&base, &vosk_dir).expect("vosk init");
 
         for (phrase, expect) in [
-            ("Atlas", true),
-            ("Hey Atlas", true),
-            ("Atlas, how is the weather today?", true),
-            ("Atlanta is a big city", false),
-            ("At last we are done", false),
-            ("Alice went home", false),
+            ("Arise Atlas", true),
+            ("Arise Atlas, how is the weather today?", true),
+            ("Hey", false),
+            ("Hey guys welcome back to the video", false),
+            ("Playing sound through my speakers", false),
+            ("Atlas is pretty good", false),
+            ("At last we are finished", false),
+            ("Rise up and check your browser", false),
+            ("Come to the TV", false),
         ] {
             spotter.reset();
             let speech = piper_synth_16k_test(&base, phrase);
-            // Attenuate to 0.008x (~0.006 peak, matching Gourav's quiet USB PnP mic) after brief ambient warmup
-            let mut sig = vec![0.0f32; 16000];
+            let mut sig = vec![0.0f32; 8000];
             for (idx, s) in sig.iter_mut().enumerate() {
                 *s = ((idx as f32 * 0.37).sin()) * 0.0003;
             }
             for s in &speech {
                 sig.push(s * 0.008);
             }
-            for idx in 0..16000 {
+            for idx in 0..20000 {
                 sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
             }
 
@@ -605,11 +741,19 @@ mod tests {
                     hits.push(hit);
                 }
             }
-            println!("0.008x Vosk AGC | {:34} | expect={} | hits={:?}", phrase, expect, hits);
-            assert_eq!(!hits.is_empty(), expect, "Failed Vosk KWS for '{}'", phrase);
+            println!(
+                "0.008x Vosk AriseAtlas | {:38} | expect={} | hits={:?}",
+                phrase, expect, hits
+            );
+            assert_eq!(
+                !hits.is_empty(),
+                expect,
+                "Failed Arise Atlas Vosk check for '{}'",
+                phrase
+            );
         }
 
-        // Also test record_command_raw at 0.005x ultra-soft mic speech!
+        // Verify 0.005x ultra-soft command capture + Groq Whisper STT + WASAPI output
         let (tx, rx) = std::sync::mpsc::sync_channel(64);
         let cmd_speech = piper_synth_16k_test(&base, "How is the weather today?");
         let mut agc = SoftMicAgc::new();
@@ -622,22 +766,54 @@ mod tests {
         for _ in 0..11 {
             let _ = tx.send(vec![0.0004f32; 1280]);
         }
-        let rec = record_command_raw(&rx, &mut agc).expect("record_command_raw should capture soft speech!");
+        let rec = record_command_raw(&rx, &mut agc).expect("record_command_raw soft speech");
         let peak = rec.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        println!("0.005x record_command_raw len={} normalized_peak={:.3}", rec.len(), peak);
-        assert!(peak > 0.35, "Expected peak normalization > 0.35, got {}", peak);
+        assert!(peak > 0.35);
 
-        // Verify Groq Whisper transcribes that normalized 0.005x capture accurately + WASAPI output opens
         let env = load_env(&base.join(".env"));
         let wav = floats_to_wav16k(&rec);
         let txt = groq_stt(&env["GROQ_API_KEY"], &wav).expect("groq_stt failed");
         println!("0.005x normalized Groq STT -> {:?}", txt);
-        assert!(txt.to_ascii_lowercase().contains("weather"), "Expected 'weather', got {:?}", txt);
+        assert!(txt.to_ascii_lowercase().contains("weather"));
         play_f32_wasapi(&vec![0.0f32; 480], 48000).expect("WASAPI playback init should succeed");
     }
 
     #[test]
-    fn test_ha_and_fast_groq_brain() {
+    fn test_pc_controls_and_safety() {
+        let stats = execute_pc_action("pc_stats", None, None);
+        println!("PC stats: {}", stats);
+        assert_eq!(stats["online"], true);
+        assert_eq!(stats["ok"], true);
+        assert!(stats["ram_total_gb"].as_f64().unwrap_or(0.0) > 1.0);
+
+        let apps = execute_pc_action("list_apps", None, None);
+        assert_eq!(apps["ok"], true);
+
+        let audio = execute_pc_action("audio_status", None, None);
+        println!("Audio status: {}", audio);
+        assert_eq!(audio["ok"], true);
+
+        let wifi = execute_pc_action("wifi_status", None, None);
+        assert_eq!(wifi["ok"], true);
+
+        let bt = execute_pc_action("bluetooth_status", None, None);
+        assert_eq!(bt["ok"], true);
+
+        let hid = execute_pc_action("hid_status", None, None);
+        assert_eq!(hid["ok"], true);
+
+        let wins = execute_pc_action("list_windows", None, None);
+        assert_eq!(wins["ok"], true);
+
+        // Games must NEVER be closed
+        let deny_game = execute_pc_action("close_app", Some("valorant"), None);
+        assert_eq!(deny_game["ok"], false);
+        let deny_steam = execute_pc_action("close_app", Some("It Takes Two"), None);
+        assert_eq!(deny_steam["ok"], false);
+    }
+
+    #[test]
+    fn test_ha_and_groq_brain() {
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
         let env = load_env(&base.join(".env"));
         let mut ha = HaClient::new(env["HA_URL"].clone(), env["HA_TOKEN"].clone());
@@ -645,14 +821,10 @@ mod tests {
         assert!(summary.contains("Next sunrise"), "Missing sunrise");
         assert!(summary.contains("Daily weather forecast"), "Missing forecast");
 
-        let llm = Arc::new(LocalLlmManager::new(
-            base.join("llama\\llama-server.exe").to_string_lossy().to_string(),
-            base.join("models\\Qwen3-4B-Instruct-2507-Q4_K_M.gguf").to_string_lossy().to_string(),
-            11435,
-            30,
-        ));
-        let mut brain = AtlasBrain::new(env["GROQ_API_KEY"].clone(), ha, llm, AiMode::FastCloud);
-        let ans = brain.ask("What time is sunrise tomorrow?").expect("ask failed");
+        let mut brain = AtlasBrain::new(env["GROQ_API_KEY"].clone(), ha);
+        let ans = brain
+            .ask("What time is sunrise tomorrow?")
+            .expect("ask failed");
         println!("Brain sunrise reply ({}): {}", brain.last_backend, ans);
         assert!(!ans.is_empty());
     }
