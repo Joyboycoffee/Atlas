@@ -340,6 +340,11 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                         shared.advanced_mode.store(next_adv, Ordering::SeqCst);
                                         brain.advanced_mode_active = next_adv;
                                         log_line(base, &format!("Advanced Mode -> {}", next_adv));
+                                        if !next_adv {
+                                            pre_buf.clear();
+                                            spotter.reset();
+                                            update_status("listening");
+                                        }
                                     }
                                     if brain.pending_goodnight {
                                         brain.pending_goodnight = false;
@@ -1055,10 +1060,40 @@ mod tests {
             ans_host
         );
 
+        assert_eq!(
+            brain::detect_advanced_mode_intent("What is advanced mode?"),
+            None
+        );
+        assert_eq!(
+            brain::detect_advanced_mode_intent("Turn off advance mode"),
+            Some((false, true))
+        );
+        assert_eq!(
+            brain::detect_advanced_mode_intent("Turn advance mode off"),
+            Some((false, true))
+        );
+        assert_eq!(
+            brain::detect_advanced_mode_intent("Go back to standby"),
+            Some((false, true))
+        );
+        assert_eq!(
+            brain::detect_advanced_mode_intent("Turn off advanced mode and mute volume"),
+            Some((false, false))
+        );
+
         let ans_adv = brain
             .ask("Turn on advanced mode")
             .expect("adv ask failed");
-        println!("Advanced mode reply: {} | pending={:?}", ans_adv, brain.pending_advanced_mode);
+        println!("Advanced mode ON reply ({}): {} | pending={:?}", brain.last_backend, ans_adv, brain.pending_advanced_mode);
         assert_eq!(brain.pending_advanced_mode, Some(true));
+        assert!(brain.advanced_mode_active);
+        brain.pending_advanced_mode = None;
+
+        let ans_off = brain
+            .ask("Turn off advance mode.")
+            .expect("adv off ask failed");
+        println!("Advanced mode OFF reply ({}): {} | pending={:?}", brain.last_backend, ans_off, brain.pending_advanced_mode);
+        assert_eq!(brain.pending_advanced_mode, Some(false));
+        assert!(!brain.advanced_mode_active);
     }
 }

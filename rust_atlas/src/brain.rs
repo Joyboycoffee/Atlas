@@ -45,6 +45,122 @@ pub fn groq_stt(groq_key: &str, wav_bytes: &[u8]) -> Result<String, String> {
     Ok(strip_wake_prefix(raw))
 }
 
+pub fn detect_advanced_mode_intent(text: &str) -> Option<(bool, bool)> {
+    let cleaned: String = text
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() {
+        return None;
+    }
+
+    let question_prefixes = [
+        "what ",
+        "why ",
+        "how ",
+        "when ",
+        "where ",
+        "who ",
+        "is advanced",
+        "is advance",
+        "are you in advanced",
+        "are you in advance",
+        "do you have advanced",
+        "explain ",
+    ];
+    if question_prefixes.iter().any(|q| norm.starts_with(q)) {
+        return None;
+    }
+
+    let padded = format!(" {} ", norm);
+    let mode_nouns = [
+        "advanced mode",
+        "advance mode",
+        "live conversation mode",
+        "live conversation",
+        "live mode",
+        "continuous mode",
+        "conversation mode",
+        "hands free mode",
+        "endless mode",
+    ];
+    let has_noun = mode_nouns.iter().any(|n| padded.contains(&format!(" {} ", n)));
+
+    let standby_phrases = [
+        "go back to standby",
+        "return to standby",
+        "back to standby",
+        "standby mode",
+        "wake word mode",
+        "back to wake word",
+        "normal mode",
+    ];
+    let is_standby = standby_phrases
+        .iter()
+        .any(|p| padded.contains(&format!(" {} ", p)));
+
+    let off_cues = [
+        "turn off",
+        "switch off",
+        "shut off",
+        "shut down",
+        "disable",
+        "deactivate",
+        "exit",
+        "stop",
+        "leave",
+        "quit",
+        "close",
+        "end",
+        "cancel",
+    ];
+    let on_cues = [
+        "turn on",
+        "switch on",
+        "enable",
+        "activate",
+        "start",
+        "enter",
+        "begin",
+    ];
+
+    let has_off = is_standby
+        || (has_noun
+            && (off_cues.iter().any(|c| padded.contains(&format!(" {} ", c)))
+                || padded.contains(" mode off ")
+                || norm.ends_with(" off")));
+    let has_on = !has_off
+        && has_noun
+        && (on_cues.iter().any(|c| padded.contains(&format!(" {} ", c)))
+            || padded.contains(" mode on ")
+            || norm.ends_with(" on"));
+
+    let enabled = if has_off {
+        false
+    } else if has_on {
+        true
+    } else {
+        return None;
+    };
+
+    let has_compound = padded.contains(" and ")
+        || padded.contains(" then ")
+        || padded.contains(" also ")
+        || padded.contains(" plus ");
+    let noise_words = [
+        "hey", "hi", "jarvis", "please", "can", "could", "would", "will", "you", "the", "to",
+        "for", "me", "now", "right", "just", "okay", "ok", "alright", "actually",
+    ];
+    let core_count = norm
+        .split_whitespace()
+        .filter(|w| !noise_words.contains(w))
+        .count();
+    let standalone = !has_compound && core_count <= 5;
+    Some((enabled, standalone))
+}
+
 pub fn strip_wake_prefix(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let prefixes = [
@@ -246,6 +362,24 @@ impl JarvisBrain {
             self.history.clear();
         }
 
+        let detected_adv = detect_advanced_mode_intent(user_text);
+        if let Some((enabled, standalone)) = detected_adv {
+            self.pending_advanced_mode = Some(enabled);
+            self.advanced_mode_active = enabled;
+            if standalone {
+                let reply = if enabled {
+                    "Advanced mode is on. Talk freely without the wake word.".to_string()
+                } else {
+                    "Advanced mode is off. Say Jarvis or Hey Jarvis whenever you need me.".to_string()
+                };
+                self.last_backend = "local-intent".into();
+                self.history.push(json!({"role": "user", "content": user_text}));
+                self.history.push(json!({"role": "assistant", "content": reply}));
+                self.last_turn = Instant::now();
+                return Ok(reply);
+            }
+        }
+
         let now_str = HaClient::now_ist_string();
         let ha_state = self.ha.get_summary();
         let ha_block = if ha_state.is_empty() {
@@ -257,10 +391,11 @@ impl JarvisBrain {
             )
         };
 
-        let mode_note = if self.advanced_mode_active {
-            "LIVE CONVERSATION (ADVANCED MODE) IS ACTIVE: Gourav does not need the wake word right now and is talking continuously; respond naturally like a live partner and handle commands immediately."
-        } else {
-            "Standby wake mode is active (Gourav can say 'Hey Jarvis, turn on advanced mode' anytime for hands-free live conversation)."
+        let mode_note = match detected_adv {
+            Some((false, _)) => "STATE UPDATE: Advanced Mode has JUST been turned OFF per Gourav's command; confirm briefly and handle the rest of his request.",
+            Some((true, _)) => "STATE UPDATE: Advanced Mode has JUST been turned ON per Gourav's command; confirm briefly and handle the rest of his request.",
+            None if self.advanced_mode_active => "LIVE CONVERSATION (ADVANCED MODE) IS ACTIVE: Gourav does not need the wake word right now and is talking continuously; respond naturally like a live partner and handle commands immediately.",
+            None => "Standby wake mode is active (Gourav can say 'Hey Jarvis, turn on advanced mode' anytime for hands-free live conversation).",
         };
 
         let sys_prompt = format!(
@@ -272,7 +407,7 @@ impl JarvisBrain {
             STRICT RULES:\n\
             1. Use ha_call_service for Home Assistant devices with exact entity_ids from Controllable devices.\n\
             2. Use pc_control for Windows PC tasks: launching games/apps (check list_apps if unsure), switching sound devices (check audio_status if unsure), volume/media, Bluetooth/Wi-Fi, HID devices, window or system transparency, screen lock/off, or pc_stats. NEVER attempt to close games.\n\
-            3. Use set_advanced_mode when Gourav asks to enter/enable or exit/turn off Advanced Mode.\n\
+            3. CRITICAL: NEVER claim Advanced Mode is on or off in text without calling set_advanced_mode(enabled=true/false) in that turn — text alone does not switch modes.\n\
             4. NEVER invent bills, units, temperatures, weather, or sunrise/sunset times.\n\
             5. Only confirm actions whose tool result returned ok=true; report the real reason cleanly if ok=false.\n\
             6. Reply in 1 to 3 clear natural spoken sentences. Never say entity_ids aloud. \
@@ -332,6 +467,19 @@ impl JarvisBrain {
                 let raw_reply = msg["content"].as_str().unwrap_or("");
                 let reply = clean_reply(raw_reply);
                 if !reply.is_empty() {
+                    if self.pending_advanced_mode.is_none() && self.advanced_mode_active {
+                        let rl = reply.to_ascii_lowercase();
+                        if rl.contains("advanced mode is off")
+                            || rl.contains("advanced mode is now off")
+                            || rl.contains("advanced mode is already off")
+                            || rl.contains("advance mode is off")
+                            || rl.contains("returning to wake word")
+                            || rl.contains("back to standby")
+                        {
+                            self.pending_advanced_mode = Some(false);
+                            self.advanced_mode_active = false;
+                        }
+                    }
                     self.last_backend = format!("groq:{}", model);
                     self.history.push(json!({"role": "user", "content": user_text}));
                     self.history.push(json!({"role": "assistant", "content": reply}));
