@@ -6,6 +6,7 @@
 mod audio;
 mod brain;
 mod ha;
+mod nectar;
 mod pc;
 mod vosk;
 
@@ -67,6 +68,7 @@ const WM_UPDATE_TRAY_TIP: u32 = WM_APP + 2;
 const ID_LISTEN_NOW: usize = 1001;
 const ID_TOGGLE_ADVANCED: usize = 1002;
 const ID_OPEN_HA: usize = 1003;
+const ID_TOGGLE_PRIVATE: usize = 1004;
 const ID_OPEN_LOG: usize = 1005;
 const ID_EXIT: usize = 1006;
 
@@ -77,6 +79,7 @@ struct SharedState {
     stop: AtomicBool,
     manual_trigger: AtomicBool,
     advanced_mode: AtomicBool,
+    private_mode: AtomicBool,
     base_dir: PathBuf,
     ha_url: String,
     hwnd: Mutex<usize>,
@@ -158,10 +161,13 @@ fn run_goodnight(ssh_alias: &str, base: &Path) {
 
 fn set_tray_tip(hwnd: HWND, state: &SharedState) {
     let st = state.status.lock().unwrap().clone();
-    let tip = if state.advanced_mode.load(Ordering::Relaxed) {
-        format!("Jarvis [ADVANCED LIVE] ({})", st)
-    } else {
-        format!("Jarvis ({})", st)
+    let adv = state.advanced_mode.load(Ordering::Relaxed);
+    let priv_on = state.private_mode.load(Ordering::Relaxed);
+    let tip = match (priv_on, adv) {
+        (true, true) => format!("Jarvis [PRIVATE + ADV] ({})", st),
+        (true, false) => format!("Jarvis [PRIVATE OFFLINE] ({})", st),
+        (false, true) => format!("Jarvis [ADVANCED LIVE] ({})", st),
+        (false, false) => format!("Jarvis ({})", st),
     };
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -191,6 +197,9 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
                 snap["state"] = serde_json::json!(*shared.status.lock().unwrap());
                 snap["advanced_mode"] =
                     serde_json::json!(shared.advanced_mode.load(Ordering::Relaxed));
+                snap["private_mode"] =
+                    serde_json::json!(shared.private_mode.load(Ordering::Relaxed));
+                snap["nectar_link"] = nectar::nectar_health_summary();
                 let body = snap.to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -285,12 +294,21 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
         while !shared.stop.load(Ordering::Relaxed) {
             let adv_on = shared.advanced_mode.load(Ordering::Relaxed);
+            let priv_on = shared.private_mode.load(Ordering::Relaxed);
             brain.advanced_mode_active = adv_on;
+            brain.private_mode = priv_on;
+            let standby_label = || {
+                if shared.private_mode.load(Ordering::Relaxed) {
+                    "private offline"
+                } else {
+                    "listening"
+                }
+            };
 
             if adv_on {
                 pre_buf.clear();
                 spotter.reset();
-                update_status("advanced live");
+                update_status(if priv_on { "private + adv" } else { "advanced live" });
 
                 if let Some(samples) = record_command_raw_opts(
                     &mic.rx,
@@ -302,8 +320,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     adv_idle_start = Instant::now();
                     update_status("thinking");
                     let t0 = Instant::now();
-                    let wav = floats_to_wav16k(&samples);
-                    match groq_stt(&groq_key, &wav) {
+                    let stt_res = if priv_on {
+                        spotter.transcribe_offline_f32(&samples)
+                    } else {
+                        let wav = floats_to_wav16k(&samples);
+                        groq_stt(&groq_key, &wav)
+                    };
+                    match stt_res {
                         Ok(text) => {
                             let stt_dt = t0.elapsed().as_secs_f32();
                             if text.trim().len() <= 1 {
@@ -312,30 +335,41 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                             if last_tts_end.elapsed() < Duration::from_secs(4)
                                 && is_self_echo(&text, &last_tts_reply)
                             {
-                                log_line(base, &format!("Self-echo suppressed ({:.2}s STT): {}", stt_dt, text));
+                                log_line(base, &format!("Self-echo suppressed ({:.2}s STT): {}", stt_dt, nectar::scrub_sensitive_for_cloud(&text)));
                                 drain_mic(&mic.rx, Duration::from_millis(120));
                                 continue;
                             }
-                            log_line(base, &format!("User [Adv] ({:.2}s STT): {}", stt_dt, text));
+                            let stt_tag = if priv_on { "Offline Vosk" } else { "STT" };
+                            log_line(base, &format!("User [Adv] ({:.2}s {}): {}", stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&text)));
                             let t1 = Instant::now();
                             match brain.ask(&text) {
                                 Ok(reply) => {
                                     let llm_dt = t1.elapsed().as_secs_f32();
                                     *shared.last_backend.lock().unwrap() = brain.last_backend.clone();
-                                    log_line(
-                                        base,
-                                        &format!("Jarvis [Adv] ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
-                                    );
+                                    if brain.last_reply_sensitive {
+                                        log_line(base, &format!("Jarvis [Adv] ({}, {:.2}s): [Private Nectar Link response spoken locally — redacted]", brain.last_backend, llm_dt));
+                                    } else {
+                                        log_line(
+                                            base,
+                                            &format!("Jarvis [Adv] ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
+                                        );
+                                    }
                                     update_status("speaking");
                                     if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
                                         log_line(base, &format!("TTS error: {}", e));
                                     }
                                     // Flush acoustic reverb + speaker ring-out so Jarvis never hears himself
-                                    drain_mic(&mic.rx, Duration::from_millis(480));
+                                    let drain_ms = if brain.last_reply_sensitive { 680 } else { 480 };
+                                    drain_mic(&mic.rx, Duration::from_millis(drain_ms));
                                     last_tts_reply = reply;
                                     last_tts_end = Instant::now();
                                     adv_idle_start = Instant::now();
 
+                                    if let Some(next_priv) = brain.pending_private_mode.take() {
+                                        shared.private_mode.store(next_priv, Ordering::SeqCst);
+                                        brain.private_mode = next_priv;
+                                        log_line(base, &format!("Offline Private Mode -> {}", next_priv));
+                                    }
                                     if let Some(next_adv) = brain.pending_advanced_mode.take() {
                                         shared.advanced_mode.store(next_adv, Ordering::SeqCst);
                                         brain.advanced_mode_active = next_adv;
@@ -343,8 +377,14 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                         if !next_adv {
                                             pre_buf.clear();
                                             spotter.reset();
-                                            update_status("listening");
+                                            update_status(standby_label());
                                         }
+                                    } else {
+                                        update_status(if shared.advanced_mode.load(Ordering::Relaxed) {
+                                            if shared.private_mode.load(Ordering::Relaxed) { "private + adv" } else { "advanced live" }
+                                        } else {
+                                            standby_label()
+                                        });
                                     }
                                     if brain.pending_goodnight {
                                         brain.pending_goodnight = false;
@@ -475,29 +515,45 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 }
                 update_status("thinking");
                 let t0 = Instant::now();
-                let wav = floats_to_wav16k(&samples);
-                match groq_stt(&groq_key, &wav) {
+                let stt_res = if priv_on {
+                    spotter.transcribe_offline_f32(&samples)
+                } else {
+                    let wav = floats_to_wav16k(&samples);
+                    groq_stt(&groq_key, &wav)
+                };
+                match stt_res {
                     Ok(text) => {
                         let stt_dt = t0.elapsed().as_secs_f32();
-                        log_line(base, &format!("User ({:.2}s STT): {}", stt_dt, text));
+                        let stt_tag = if priv_on { "Offline Vosk" } else { "STT" };
+                        log_line(base, &format!("User ({:.2}s {}): {}", stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&text)));
                         if text.len() > 1 {
                             let t1 = Instant::now();
                             match brain.ask(&text) {
                                 Ok(reply) => {
                                     let llm_dt = t1.elapsed().as_secs_f32();
                                     *shared.last_backend.lock().unwrap() = brain.last_backend.clone();
-                                    log_line(
-                                        base,
-                                        &format!("Jarvis ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
-                                    );
+                                    if brain.last_reply_sensitive {
+                                        log_line(base, &format!("Jarvis ({}, {:.2}s): [Private Nectar Link response spoken locally — redacted]", brain.last_backend, llm_dt));
+                                    } else {
+                                        log_line(
+                                            base,
+                                            &format!("Jarvis ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
+                                        );
+                                    }
                                     update_status("speaking");
                                     if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
                                         log_line(base, &format!("TTS error: {}", e));
                                     }
-                                    drain_mic(&mic.rx, Duration::from_millis(480));
+                                    let drain_ms = if brain.last_reply_sensitive { 680 } else { 480 };
+                                    drain_mic(&mic.rx, Duration::from_millis(drain_ms));
                                     last_tts_reply = reply;
                                     last_tts_end = Instant::now();
 
+                                    if let Some(next_priv) = brain.pending_private_mode.take() {
+                                        shared.private_mode.store(next_priv, Ordering::SeqCst);
+                                        brain.private_mode = next_priv;
+                                        log_line(base, &format!("Offline Private Mode -> {}", next_priv));
+                                    }
                                     if let Some(next_adv) = brain.pending_advanced_mode.take() {
                                         shared.advanced_mode.store(next_adv, Ordering::SeqCst);
                                         brain.advanced_mode_active = next_adv;
@@ -542,9 +598,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             pre_buf.clear();
             spotter.reset();
             if shared.advanced_mode.load(Ordering::Relaxed) {
-                update_status("advanced live");
+                update_status(if shared.private_mode.load(Ordering::Relaxed) { "private + adv" } else { "advanced live" });
             } else {
-                update_status("listening");
+                update_status(standby_label());
             }
         }
     }
@@ -639,6 +695,10 @@ unsafe extern "system" fn wnd_proc(
                     .get()
                     .map(|s| s.advanced_mode.load(Ordering::Relaxed))
                     .unwrap_or(false);
+                let priv_on = GLOBAL_STATE
+                    .get()
+                    .map(|s| s.private_mode.load(Ordering::Relaxed))
+                    .unwrap_or(false);
                 AppendMenuW(
                     hmenu,
                     MF_STRING,
@@ -650,6 +710,12 @@ unsafe extern "system" fn wnd_proc(
                     MF_STRING | if adv { MF_CHECKED } else { MF_UNCHECKED },
                     ID_TOGGLE_ADVANCED,
                     to_wide("Advanced Live Mode").as_ptr(),
+                );
+                AppendMenuW(
+                    hmenu,
+                    MF_STRING | if priv_on { MF_CHECKED } else { MF_UNCHECKED },
+                    ID_TOGGLE_PRIVATE,
+                    to_wide("Offline Private Mode (Zero Cloud)").as_ptr(),
                 );
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                 AppendMenuW(
@@ -691,6 +757,13 @@ unsafe extern "system" fn wnd_proc(
                     ID_TOGGLE_ADVANCED => {
                         let prev = st.advanced_mode.load(Ordering::Relaxed);
                         st.advanced_mode.store(!prev, Ordering::SeqCst);
+                        set_tray_tip(hwnd, st);
+                    }
+                    ID_TOGGLE_PRIVATE => {
+                        let prev = st.private_mode.load(Ordering::Relaxed);
+                        let next = !prev;
+                        st.private_mode.store(next, Ordering::SeqCst);
+                        log_line(&st.base_dir, &format!("Offline Private Mode tray -> {}", next));
                         set_tray_tip(hwnd, st);
                     }
                     ID_OPEN_HA => {
@@ -763,6 +836,7 @@ fn main() {
         stop: AtomicBool::new(false),
         manual_trigger: AtomicBool::new(false),
         advanced_mode: AtomicBool::new(false),
+        private_mode: AtomicBool::new(false),
         base_dir: base_dir.clone(),
         ha_url,
         hwnd: Mutex::new(0),
@@ -837,6 +911,8 @@ fn main() {
 mod tests {
     use super::*;
 
+    static VOSK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn piper_synth_16k_test(base: &Path, text: &str) -> Vec<f32> {
         let piper_exe = base.join("piper\\piper\\piper.exe");
         let ryan_onnx = base.join("models\\piper-ryan\\en_US-ryan-medium.onnx");
@@ -903,6 +979,7 @@ mod tests {
 
     #[test]
     fn test_vosk_jarvis_no_false_positives() {
+        let _guard = VOSK_TEST_LOCK.lock().unwrap();
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
         let vosk_dir = base.join("models\\vosk-model-small-en-in-0.4");
         let mut spotter = VoskWakeSpotter::new(&base, &vosk_dir).expect("vosk init");
@@ -1095,5 +1172,95 @@ mod tests {
         println!("Advanced mode OFF reply ({}): {} | pending={:?}", brain.last_backend, ans_off, brain.pending_advanced_mode);
         assert_eq!(brain.pending_advanced_mode, Some(false));
         assert!(!brain.advanced_mode_active);
+    }
+
+    #[test]
+    fn test_nectar_link_and_zero_cloud_privacy() {
+        assert_eq!(
+            nectar::detect_nectar_intent("Read my notifications"),
+            Some(nectar::NectarQuery::ReadNotifications {
+                app_filter: None,
+                include_pc: false
+            })
+        );
+        assert_eq!(
+            nectar::detect_nectar_intent("Any OTP on my phone?"),
+            Some(nectar::NectarQuery::ReadOtp)
+        );
+        assert_eq!(
+            nectar::detect_nectar_intent("Check Nectar Link"),
+            Some(nectar::NectarQuery::DeviceStatus)
+        );
+        assert_eq!(
+            nectar::detect_nectar_intent("Read my Windows notifications"),
+            Some(nectar::NectarQuery::ReadNotifications {
+                app_filter: None,
+                include_pc: true
+            })
+        );
+
+        assert_eq!(nectar::extract_otp_codes("Your verification code is 482910 for login"), vec!["482910"]);
+        assert_eq!(nectar::format_digits_for_speech("Your OTP is 482910."), "Your OTP is 4 8 2 9 1 0.");
+        assert_eq!(
+            nectar::scrub_sensitive_for_cloud("My bank OTP is 482910 please note"),
+            "My bank OTP is [REDACTED_SECRET] please note"
+        );
+        let texts = nectar::extract_toast_texts(
+            "<toast><visual><binding><text>SBI</text><text>OTP &amp; code is 739104</text></binding></visual></toast>",
+        );
+        assert_eq!(texts, vec!["SBI", "OTP & code is 739104"]);
+
+        let health = nectar::nectar_health_summary();
+        println!("Nectar health summary: {}", health);
+        assert_eq!(health["configured"], true);
+        assert_eq!(health["port"], 53320);
+        assert_eq!(health["api_reachable"], true);
+
+        // Zero-cloud test: INVALID_CLOUD_KEY proves neither notifications/OTPs nor Private Mode call Groq
+        let mut isolated_brain = JarvisBrain::new(
+            "INVALID_CLOUD_KEY".into(),
+            HaClient::new(String::new(), String::new()),
+        );
+        let r_notif = isolated_brain
+            .ask("Read my notifications")
+            .expect("local nectar notifications must never hit cloud");
+        assert_eq!(isolated_brain.last_backend, "local-nectar");
+        assert!(isolated_brain.last_reply_sensitive);
+        println!("Local Nectar status len={} (redacted check)", r_notif.len());
+
+        let r_priv = isolated_brain
+            .ask("Turn on offline private mode")
+            .expect("private mode switch must be local");
+        assert_eq!(isolated_brain.pending_private_mode, Some(true));
+        assert!(isolated_brain.private_mode);
+        assert!(r_priv.to_ascii_lowercase().contains("offline private mode"));
+
+        let r_otp = isolated_brain
+            .ask("Do I have any OTP?")
+            .expect("local OTP check failed");
+        assert_eq!(isolated_brain.last_backend, "local-nectar");
+        assert!(isolated_brain.last_reply_sensitive);
+        assert!(!r_otp.is_empty());
+
+        let r_stats = isolated_brain
+            .ask("Check my CPU stats")
+            .expect("offline PC stats failed");
+        assert_eq!(isolated_brain.last_backend, "local-offline");
+        assert!(r_stats.contains("CPU"));
+
+        let _guard = VOSK_TEST_LOCK.lock().unwrap();
+        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
+        let vosk_dir = base.join("models\\vosk-model-small-en-in-0.4");
+        let mut spotter = VoskWakeSpotter::new(&base, &vosk_dir).expect("vosk init");
+        let speech = piper_synth_16k_test(&base, "read my notifications");
+        let offline_txt = spotter
+            .transcribe_offline_f32(&speech)
+            .expect("offline vosk stt failed");
+        println!("Offline Vosk STT -> {:?}", offline_txt);
+        assert!(
+            offline_txt.contains("notification") || offline_txt.contains("read"),
+            "Unexpected offline Vosk transcript: {:?}",
+            offline_txt
+        );
     }
 }

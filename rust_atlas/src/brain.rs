@@ -1,6 +1,9 @@
 //! Pure Groq ultra-fast STT + smart conversational brain for Jarvis with HA and PC control.
 
 use crate::ha::HaClient;
+use crate::nectar::{
+    detect_nectar_intent, handle_nectar_query_local, handle_nectar_tool, scrub_sensitive_for_cloud,
+};
 use crate::pc::execute_pc_action;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -161,6 +164,119 @@ pub fn detect_advanced_mode_intent(text: &str) -> Option<(bool, bool)> {
     Some((enabled, standalone))
 }
 
+/// Detect explicit requests to toggle 100% Offline Private Mode (blocks all Groq cloud calls).
+pub fn detect_private_mode_intent(text: &str) -> Option<(bool, bool)> {
+    let cleaned: String = text
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() {
+        return None;
+    }
+    if norm.starts_with("what ") || norm.starts_with("why ") || norm.starts_with("how ") || norm.starts_with("is private") {
+        return None;
+    }
+
+    let padded = format!(" {} ", norm);
+    let nouns = [
+        "private mode",
+        "privacy mode",
+        "offline mode",
+        "local mode",
+        "local only mode",
+        "zero cloud",
+    ];
+    let has_noun = nouns.iter().any(|n| padded.contains(&format!(" {} ", n)));
+    if !has_noun && !padded.contains(" stay offline ") && !padded.contains(" go offline ") && !padded.contains(" go online ") {
+        return None;
+    }
+
+    let off_cues = ["turn off", "switch off", "disable", "exit", "stop", "leave", "go online", "enable cloud"];
+    let on_cues = ["turn on", "switch on", "enable", "activate", "start", "enter", "stay offline", "go offline", "zero cloud"];
+    let has_off = off_cues.iter().any(|c| padded.contains(&format!(" {} ", c))) || padded.contains(" mode off ") || norm.ends_with(" off");
+    let has_on = !has_off && (on_cues.iter().any(|c| padded.contains(&format!(" {} ", c))) || padded.contains(" mode on ") || norm.ends_with(" on") || has_noun);
+
+    let enabled = if has_off {
+        false
+    } else if has_on {
+        true
+    } else {
+        return None;
+    };
+
+    let has_compound = padded.contains(" and ") || padded.contains(" then ") || padded.contains(" also ");
+    let noise = ["hey", "hi", "jarvis", "please", "can", "could", "would", "you", "the", "to", "now", "okay", "ok"];
+    let core_count = norm.split_whitespace().filter(|w| !noise.contains(w)).count();
+    Some((enabled, !has_compound && core_count <= 5))
+}
+
+fn handle_offline_fallback_intent(text: &str) -> (String, bool) {
+    let low = text.to_ascii_lowercase();
+    let padded = format!(" {} ", low);
+
+    if let Some(nq) = detect_nectar_intent(text) {
+        return handle_nectar_query_local(nq);
+    }
+    if padded.contains(" time") || padded.contains(" date") || padded.contains(" day") {
+        return (format!("Right now it is {}.", HaClient::now_ist_string()), false);
+    }
+    if padded.contains(" mute") && padded.contains(" unmute") {
+        let _ = execute_pc_action("volume_mute", None, None);
+        return ("Toggled mute on your PC.".into(), false);
+    }
+    if padded.contains(" mute") {
+        let _ = execute_pc_action("volume_mute", None, None);
+        return ("Toggled mute on your PC.".into(), false);
+    }
+    if padded.contains(" volume up") || padded.contains(" louder") || padded.contains(" increase volume") {
+        let v = execute_pc_action("volume_up", None, Some("10"));
+        let pct = v["volume_pct"].as_i64().unwrap_or(50);
+        return (format!("Volume set to {} percent.", pct), false);
+    }
+    if padded.contains(" volume down") || padded.contains(" quieter") || padded.contains(" decrease volume") || padded.contains(" lower volume") {
+        let v = execute_pc_action("volume_down", None, Some("10"));
+        let pct = v["volume_pct"].as_i64().unwrap_or(40);
+        return (format!("Volume set to {} percent.", pct), false);
+    }
+    if padded.contains(" wifi") || padded.contains(" wi-fi") {
+        let w = execute_pc_action("wifi_status", None, None);
+        let st = w["state"].as_str().unwrap_or("checked");
+        let n = w["nearby_network_count"].as_u64().unwrap_or(0);
+        return (format!("Wi-Fi status is {}, with {} nearby networks visible.", st, n), false);
+    }
+    if padded.contains(" bluetooth") {
+        let b = execute_pc_action("bluetooth_status", None, None);
+        let cnt = b["devices"].as_array().map(|a| a.len()).unwrap_or(0);
+        return (format!("Checked Bluetooth locally. {} devices are listed.", cnt), false);
+    }
+    if padded.contains(" stats") || padded.contains(" cpu") || padded.contains(" ram") || padded.contains(" memory") || padded.contains(" gpu") || padded.contains(" temperature") {
+        let s = execute_pc_action("pc_stats", None, None);
+        let cpu = s["cpu_usage"].as_i64().unwrap_or(0);
+        let ram = s["ram_usage"].as_i64().unwrap_or(0);
+        let gpu_t = s["gpu_temp_c"].as_f64().unwrap_or(0.0);
+        return (format!("Your PC CPU is at {} percent, RAM is at {} percent, and GPU is {:.0} degrees Celsius.", cpu, ram, gpu_t), false);
+    }
+    if padded.contains(" lock screen") || padded.contains(" lock my pc") {
+        let _ = execute_pc_action("lock_screen", None, None);
+        return ("Locking your PC screen now.".into(), false);
+    }
+    if let Some(after_open) = low.split("open ").nth(1) {
+        let target = after_open.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ').trim();
+        if !target.is_empty() {
+            let r = execute_pc_action("open_app", Some(target), None);
+            if r["ok"].as_bool().unwrap_or(false) {
+                return (format!("Opening {} on your PC.", target), false);
+            }
+        }
+    }
+    (
+        "Offline Private Mode is active, so nothing leaves your PC. I can check Nectar Link notifications, OTPs, phone status, PC stats, volume, or turn off private mode.".into(),
+        false,
+    )
+}
+
 pub fn strip_wake_prefix(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let prefixes = [
@@ -199,6 +315,10 @@ pub struct JarvisBrain {
     pub pending_goodnight: bool,
     pub pending_advanced_mode: Option<bool>,
     pub advanced_mode_active: bool,
+    pub pending_private_mode: Option<bool>,
+    pub private_mode: bool,
+    pub pending_local_reply: Option<(String, bool)>,
+    pub last_reply_sensitive: bool,
     pub last_backend: String,
 }
 
@@ -212,6 +332,10 @@ impl JarvisBrain {
             pending_goodnight: false,
             pending_advanced_mode: None,
             advanced_mode_active: false,
+            pending_private_mode: None,
+            private_mode: false,
+            pending_local_reply: None,
+            last_reply_sensitive: false,
             last_backend: "none".into(),
         }
     }
@@ -283,6 +407,24 @@ impl JarvisBrain {
         arr.push(json!({
             "type": "function",
             "function": {
+                "name": "nectar_link",
+                "description": "Read Gourav's Nectar Link notifications, OTP verification codes, paired phone status, synced clipboard, or local Windows notifications 100% locally on this PC. Results stay completely private and never go back to cloud.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["read_notifications", "read_otp", "device_status", "read_clipboard", "read_pc_notifications"]
+                        },
+                        "app_filter": {"type": "string", "description": "Optional app or sender keyword like 'whatsapp', 'sbi', 'gmail'"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
                 "name": "good_night",
                 "description": "Run the Good Night shutdown routine when the user explicitly says good night: arms a 10-second cancellable PC shutdown countdown and powers off the HP home server.",
                 "parameters": {"type": "object", "properties": {}}
@@ -343,6 +485,14 @@ impl JarvisBrain {
             };
             return self.ha.call_service(d, s, e, data);
         }
+        if name == "nectar_link" {
+            let act = args["action"].as_str().unwrap_or("read_notifications");
+            let app = args["app_filter"].as_str();
+            let (reply, sensitive) = handle_nectar_tool(act, app);
+            // Seal notification/OTP output inside pending_local_reply so zero content goes back to Groq
+            self.pending_local_reply = Some((reply, sensitive));
+            return json!({"ok": true, "handled_locally": true, "cloud_redacted": true});
+        }
         if name == "pc_control" {
             let act = args["action"].as_str().unwrap_or("");
             let tgt = args["target"].as_str();
@@ -353,6 +503,8 @@ impl JarvisBrain {
     }
 
     pub fn ask(&mut self, user_text: &str) -> Result<String, String> {
+        self.last_reply_sensitive = false;
+        self.pending_local_reply = None;
         let hist_ttl = if self.advanced_mode_active {
             Duration::from_secs(900)
         } else {
@@ -360,6 +512,24 @@ impl JarvisBrain {
         };
         if self.last_turn.elapsed() > hist_ttl {
             self.history.clear();
+        }
+
+        if let Some((priv_en, standalone)) = detect_private_mode_intent(user_text) {
+            self.pending_private_mode = Some(priv_en);
+            self.private_mode = priv_en;
+            if priv_en {
+                self.history.clear();
+            }
+            if standalone {
+                let reply = if priv_en {
+                    "Offline private mode is now on. Speech recognition, Nectar Link notifications, and PC controls run locally with zero cloud calls.".to_string()
+                } else {
+                    "Offline private mode is off. Cloud voice transcription and AI chat are enabled again, while Nectar Link notifications and OTPs still stay 100 percent local.".to_string()
+                };
+                self.last_backend = "local-intent".into();
+                self.last_turn = Instant::now();
+                return Ok(reply);
+            }
         }
 
         let detected_adv = detect_advanced_mode_intent(user_text);
@@ -373,11 +543,30 @@ impl JarvisBrain {
                     "Advanced mode is off. Say Jarvis or Hey Jarvis whenever you need me.".to_string()
                 };
                 self.last_backend = "local-intent".into();
-                self.history.push(json!({"role": "user", "content": user_text}));
-                self.history.push(json!({"role": "assistant", "content": reply}));
+                if !self.private_mode {
+                    self.history.push(json!({"role": "user", "content": user_text}));
+                    self.history.push(json!({"role": "assistant", "content": reply}));
+                }
                 self.last_turn = Instant::now();
                 return Ok(reply);
             }
+        }
+
+        // Strict local path BEFORE any cloud LLM: zero Nectar Link data or OTPs ever touch Groq
+        if let Some(nq) = detect_nectar_intent(user_text) {
+            let (reply, sensitive) = handle_nectar_query_local(nq);
+            self.last_backend = "local-nectar".into();
+            self.last_reply_sensitive = sensitive;
+            self.last_turn = Instant::now();
+            return Ok(reply);
+        }
+
+        if self.private_mode {
+            let (reply, sensitive) = handle_offline_fallback_intent(user_text);
+            self.last_backend = "local-offline".into();
+            self.last_reply_sensitive = sensitive;
+            self.last_turn = Instant::now();
+            return Ok(reply);
         }
 
         let now_str = HaClient::now_ist_string();
@@ -420,7 +609,8 @@ impl JarvisBrain {
         let keep = if self.advanced_mode_active { 16 } else { 8 };
         let start = self.history.len().saturating_sub(keep);
         messages.extend_from_slice(&self.history[start..]);
-        messages.push(json!({"role": "user", "content": user_text}));
+        let safe_user_text = scrub_sensitive_for_cloud(user_text);
+        messages.push(json!({"role": "user", "content": safe_user_text}));
         let tools = self.tools();
 
         let models = ["qwen/qwen3.8-27b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b"];
@@ -443,6 +633,13 @@ impl JarvisBrain {
                                 let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
                                 let parsed: Value = serde_json::from_str(raw_args).unwrap_or(json!({}));
                                 let res = self.run_tool(fname, &parsed);
+                                if let Some((local_reply, sensitive)) = self.pending_local_reply.take() {
+                                    // Abort cloud loop immediately: NEVER send notification/OTP data back to Groq or history
+                                    self.last_backend = "local-nectar".into();
+                                    self.last_reply_sensitive = sensitive;
+                                    self.last_turn = Instant::now();
+                                    return Ok(local_reply);
+                                }
                                 println!("[{}] Tool {}({}) -> {}", model, fname, parsed, res);
                                 convo.push(json!({
                                     "role": "tool",
@@ -481,7 +678,7 @@ impl JarvisBrain {
                         }
                     }
                     self.last_backend = format!("groq:{}", model);
-                    self.history.push(json!({"role": "user", "content": user_text}));
+                    self.history.push(json!({"role": "user", "content": safe_user_text}));
                     self.history.push(json!({"role": "assistant", "content": reply}));
                     self.last_turn = Instant::now();
                     return Ok(reply);

@@ -77,7 +77,7 @@ impl HaClient {
         }
         let resp = ureq::get(&format!("{}/api/states", self.url))
             .set("Authorization", &format!("Bearer {}", self.token))
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
             .call();
 
         let list: Vec<Value> = match resp {
