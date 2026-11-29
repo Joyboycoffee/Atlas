@@ -89,7 +89,7 @@ impl VoskWakeSpotter {
 
         // Strict grammar: supports "jarvis" and "hey jarvis" with rich phonetic distractor traps + [unk]
         let grm = CString::new(
-            r#"["jarvis", "hey jarvis", "hey", "hello", "alright", "service", "nervous", "java", "charles", "travis", "always", "office", "harvest", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "[unk]"]"#,
+            r#"["jarvis", "hey jarvis", "hey", "hello", "alright", "service", "nervous", "java", "charles", "travis", "always", "office", "harvest", "artist", "surface", "device", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "there", "what", "like", "know", "think", "good", "first", "[unk]"]"#,
         )
         .unwrap();
         let rec = unsafe { fn_rec_new_grm(model, 16000.0, grm.as_ptr()) };
@@ -148,30 +148,46 @@ impl VoskWakeSpotter {
                     for (idx, w) in arr.iter().enumerate() {
                         let word = w["word"].as_str().unwrap_or("");
                         let conf = w["conf"].as_f64().unwrap_or(0.0);
-                        if word == "jarvis" && conf >= 0.70 {
+                        if word == "jarvis" {
                             let is_hey = idx > 0 && arr[idx - 1]["word"].as_str() == Some("hey");
-                            let has_trailing = arr.len() > idx + 1;
-                            (self.fn_reset)(self.rec);
-                            return Some(WakeHit {
-                                tag: if is_hey { "HeyJarvis" } else { "Jarvis" }.to_string(),
-                                has_trailing_speech: has_trailing,
-                            });
+                            // CRITICAL: A true wake word must start the utterance!
+                            // Either idx == 0 (for "jarvis") or idx == 1 with arr[0] == "hey" (for "hey jarvis").
+                            // If it appears mid-sentence in background dialogue/video, reject it.
+                            let is_at_start = (idx == 0) || (idx == 1 && is_hey);
+                            if !is_at_start {
+                                continue;
+                            }
+                            let min_conf = if is_hey { 0.70 } else { 0.80 };
+                            if conf >= min_conf {
+                                let has_trailing = arr.len() > idx + 1;
+                                (self.fn_reset)(self.rec);
+                                return Some(WakeHit {
+                                    tag: if is_hey { "HeyJarvis" } else { "Jarvis" }.to_string(),
+                                    has_trailing_speech: has_trailing,
+                                });
+                            }
                         }
                     }
                 }
             } else if let Some(pt) = v["partial"].as_str() {
                 let words: Vec<&str> = pt.split_whitespace().collect();
                 if let Some(j_idx) = words.iter().position(|&w| w == "jarvis") {
-                    self.partial_streak = self.partial_streak.saturating_add(1);
-                    if self.partial_streak >= 3 {
-                        let is_hey = j_idx > 0 && words[j_idx - 1] == "hey";
-                        let has_trailing = words.len() > j_idx + 1;
+                    let is_hey = j_idx > 0 && words[j_idx - 1] == "hey";
+                    let is_at_start = (j_idx == 0) || (j_idx == 1 && is_hey);
+                    if is_at_start {
+                        self.partial_streak = self.partial_streak.saturating_add(1);
+                        let required_streak = if is_hey { 3 } else { 4 };
+                        if self.partial_streak >= required_streak {
+                            let has_trailing = words.len() > j_idx + 1;
+                            self.partial_streak = 0;
+                            (self.fn_reset)(self.rec);
+                            return Some(WakeHit {
+                                tag: if is_hey { "HeyJarvis" } else { "Jarvis" }.to_string(),
+                                has_trailing_speech: has_trailing,
+                            });
+                        }
+                    } else {
                         self.partial_streak = 0;
-                        (self.fn_reset)(self.rec);
-                        return Some(WakeHit {
-                            tag: if is_hey { "HeyJarvis" } else { "Jarvis" }.to_string(),
-                            has_trailing_speech: has_trailing,
-                        });
                     }
                 } else {
                     self.partial_streak = 0;

@@ -5,7 +5,9 @@ use crate::nectar::{
     detect_nectar_intent, handle_nectar_query_local, handle_nectar_tool, scrub_sensitive_for_cloud,
 };
 use crate::pc::execute_pc_action;
+use crate::timer::{parse_timer_intent, TimerIntent, TimerManager};
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub fn groq_stt(groq_key: &str, wav_bytes: &[u8]) -> Result<String, String> {
@@ -320,6 +322,7 @@ pub struct JarvisBrain {
     pub pending_local_reply: Option<(String, bool)>,
     pub last_reply_sensitive: bool,
     pub last_backend: String,
+    pub timer_mgr: Arc<Mutex<TimerManager>>,
 }
 
 impl JarvisBrain {
@@ -337,7 +340,13 @@ impl JarvisBrain {
             pending_local_reply: None,
             last_reply_sensitive: false,
             last_backend: "none".into(),
+            timer_mgr: Arc::new(Mutex::new(TimerManager::new())),
         }
+    }
+
+    pub fn with_timer_mgr(mut self, timer_mgr: Arc<Mutex<TimerManager>>) -> Self {
+        self.timer_mgr = timer_mgr;
+        self
     }
 
     fn tools(&self) -> Value {
@@ -425,6 +434,23 @@ impl JarvisBrain {
         arr.push(json!({
             "type": "function",
             "function": {
+                "name": "timer_control",
+                "description": "Set a timer, set a reminder, cancel a timer, or check remaining timer status.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["set", "cancel", "status"]},
+                        "duration_seconds": {"type": "integer", "description": "Duration in seconds (e.g. 300 for 5 minutes, 600 for 10 minutes)"},
+                        "label": {"type": "string", "description": "Label for timer or reminder, e.g. 'check oven' or '5 minutes'"},
+                        "is_reminder": {"type": "boolean", "description": "True if user asked to be reminded of something specific"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
                 "name": "good_night",
                 "description": "Run the Good Night shutdown routine when the user explicitly says good night: arms a 10-second cancellable PC shutdown countdown and powers off the HP home server.",
                 "parameters": {"type": "object", "properties": {}}
@@ -493,6 +519,23 @@ impl JarvisBrain {
             self.pending_local_reply = Some((reply, sensitive));
             return json!({"ok": true, "handled_locally": true, "cloud_redacted": true});
         }
+        if name == "timer_control" {
+            let act = args["action"].as_str().unwrap_or("status");
+            if act == "set" {
+                let secs = args["duration_seconds"].as_u64().unwrap_or(300);
+                let label = args["label"].as_str().unwrap_or("");
+                let is_rem = args["is_reminder"].as_bool().unwrap_or(false);
+                let (t, conf) = self.timer_mgr.lock().unwrap().add_timer(secs, label, is_rem);
+                return json!({"ok": true, "timer_id": t.id, "confirmation": conf});
+            } else if act == "cancel" {
+                let label = args["label"].as_str().unwrap_or("timer");
+                let (ok, conf) = self.timer_mgr.lock().unwrap().cancel_timer(label);
+                return json!({"ok": ok, "confirmation": conf});
+            } else {
+                let sum = self.timer_mgr.lock().unwrap().status_summary();
+                return json!({"ok": true, "status": sum});
+            }
+        }
         if name == "pc_control" {
             let act = args["action"].as_str().unwrap_or("");
             let tgt = args["target"].as_str();
@@ -552,6 +595,26 @@ impl JarvisBrain {
             }
         }
 
+        // Fast local path for timers and reminders (works both offline and online)
+        if let Some(t_intent) = parse_timer_intent(user_text) {
+            let reply = match t_intent {
+                TimerIntent::SetTimer { duration_secs, label, is_reminder } => {
+                    let (_, conf) = self.timer_mgr.lock().unwrap().add_timer(duration_secs, &label, is_reminder);
+                    conf
+                }
+                TimerIntent::CancelTimer { query } => {
+                    let (_, conf) = self.timer_mgr.lock().unwrap().cancel_timer(&query);
+                    conf
+                }
+                TimerIntent::StatusQuery => {
+                    self.timer_mgr.lock().unwrap().status_summary()
+                }
+            };
+            self.last_backend = "local-timer".into();
+            self.last_turn = Instant::now();
+            return Ok(reply);
+        }
+
         // Strict local path BEFORE any cloud LLM: zero Nectar Link data or OTPs ever touch Groq
         if let Some(nq) = detect_nectar_intent(user_text) {
             let (reply, sensitive) = handle_nectar_query_local(nq);
@@ -599,7 +662,8 @@ impl JarvisBrain {
             3. CRITICAL: NEVER claim Advanced Mode is on or off in text without calling set_advanced_mode(enabled=true/false) in that turn — text alone does not switch modes.\n\
             4. NEVER invent bills, units, temperatures, weather, or sunrise/sunset times.\n\
             5. Only confirm actions whose tool result returned ok=true; report the real reason cleanly if ok=false.\n\
-            6. Reply in 1 to 3 clear natural spoken sentences. Never say entity_ids aloud. \
+            6. Use timer_control to set timers or reminders, cancel timers, or check remaining time.\n\
+            7. Reply in 1 to 3 clear natural spoken sentences. Never say entity_ids aloud. \
             Keep clock times like 6:59 AM as digits and write symbols in words (rupees, percent, degrees Celsius). \
             No markdown, bullet points, asterisks, emojis, or thinking tags.",
             mode_note, now_str, ha_block

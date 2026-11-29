@@ -8,6 +8,7 @@ mod brain;
 mod ha;
 mod nectar;
 mod pc;
+mod timer;
 mod vosk;
 
 use audio::{
@@ -20,6 +21,7 @@ use brain::strip_wake_prefix;
 use brain::{groq_stt, JarvisBrain};
 use ha::HaClient;
 use pc::{execute_pc_action, get_telemetry_snapshot};
+use timer::TimerManager;
 use vosk::VoskWakeSpotter;
 
 use std::collections::{HashMap, VecDeque};
@@ -72,6 +74,13 @@ const ID_TOGGLE_PRIVATE: usize = 1004;
 const ID_OPEN_LOG: usize = 1005;
 const ID_EXIT: usize = 1006;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AntigravityNotification {
+    pub summary: String,
+    pub question: String,
+    pub details: String,
+}
+
 struct SharedState {
     status: Mutex<String>,
     mic_name: Mutex<String>,
@@ -83,6 +92,8 @@ struct SharedState {
     base_dir: PathBuf,
     ha_url: String,
     hwnd: Mutex<usize>,
+    timer_mgr: Arc<Mutex<TimerManager>>,
+    pending_announcements: Mutex<VecDeque<AntigravityNotification>>,
 }
 
 fn log_line(base: &Path, msg: &str) {
@@ -184,29 +195,313 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
     let _ = get_telemetry_snapshot(true, "", "");
     std::thread::spawn(move || {
         let addr = format!("0.0.0.0:{}", port);
-        if let Ok(listener) = TcpListener::bind(&addr) {
-            for stream in listener.incoming().flatten() {
-                let mut s = stream;
-                let _ = s.set_read_timeout(Some(Duration::from_millis(350)));
-                let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
-                let mut buf = [0u8; 512];
-                let _ = s.read(&mut buf);
-                let mic = shared.mic_name.lock().unwrap().clone();
-                let backend = shared.last_backend.lock().unwrap().clone();
-                let mut snap = get_telemetry_snapshot(true, &mic, &backend);
-                snap["state"] = serde_json::json!(*shared.status.lock().unwrap());
-                snap["advanced_mode"] =
-                    serde_json::json!(shared.advanced_mode.load(Ordering::Relaxed));
-                snap["private_mode"] =
-                    serde_json::json!(shared.private_mode.load(Ordering::Relaxed));
-                snap["nectar_link"] = nectar::nectar_health_summary();
-                let body = snap.to_string();
+        log_line(&shared.base_dir, &format!("HTTP thread starting to bind on {}", addr));
+        let listener = loop {
+            match TcpListener::bind(&addr) {
+                Ok(l) => {
+                    log_line(&shared.base_dir, &format!("Jarvis HTTP telemetry server listening on {}", addr));
+                    break l;
+                }
+                Err(e) => {
+                    log_line(&shared.base_dir, &format!("HTTP bind on {} waiting ({}), retrying in 1s...", addr, e));
+                    std::thread::sleep(Duration::from_secs(1));
+                    if shared.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+            }
+        };
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let _ = s.set_read_timeout(Some(Duration::from_millis(400)));
+            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            let mut data = Vec::with_capacity(4096);
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let header_part = String::from_utf8_lossy(&data[..pos]);
+                    let mut clen = 0usize;
+                    for line in header_part.lines() {
+                        if line.to_ascii_lowercase().starts_with("content-length:") {
+                            if let Some((_, val)) = line.split_once(':') {
+                                clen = val.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if data.len() >= pos + 4 + clen {
+                        break;
+                    }
+                } else if data.len() >= 4096 {
+                    break;
+                }
+            }
+            if data.is_empty() {
+                continue;
+            }
+            let req_str = String::from_utf8_lossy(&data);
+
+            if req_str.starts_with("POST /notify_antigravity") || req_str.starts_with("POST /antigravity_notify") {
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let summary = v["summary"].as_str().unwrap_or("Antigravity finished your task.").to_string();
+                let question = v["question"].as_str().unwrap_or("Antigravity has finished your prompt. Would you like to hear what was done?").to_string();
+                let details = v["details"].as_str().unwrap_or("").to_string();
+                shared.pending_announcements.lock().unwrap().push_back(AntigravityNotification {
+                    summary,
+                    question,
+                    details,
+                });
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                continue;
+            }
+
+            if req_str.starts_with("POST /timer") {
+                let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
+                let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let act = v["action"].as_str().unwrap_or("status");
+                let resp_body = if act == "set" {
+                    let secs = v["duration_seconds"].as_u64().unwrap_or(300);
+                    let label = v["label"].as_str().unwrap_or("");
+                    let is_rem = v["is_reminder"].as_bool().unwrap_or(false);
+                    let (t, conf) = shared.timer_mgr.lock().unwrap().add_timer(secs, label, is_rem);
+                    serde_json::json!({"ok": true, "timer_id": t.id, "confirmation": conf}).to_string()
+                } else if act == "cancel" {
+                    let query = v["query"].as_str().unwrap_or("");
+                    let (ok, conf) = shared.timer_mgr.lock().unwrap().cancel_timer(query);
+                    serde_json::json!({"ok": ok, "confirmation": conf}).to_string()
+                } else {
+                    serde_json::json!({"ok": true, "timers": shared.timer_mgr.lock().unwrap().list_timers()}).to_string()
+                };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
+                    resp_body.len(),
+                    resp_body
                 );
                 let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Both);
+                continue;
+            }
+
+            let mic = shared.mic_name.lock().unwrap().clone();
+            let backend = shared.last_backend.lock().unwrap().clone();
+            let mut snap = get_telemetry_snapshot(true, &mic, &backend);
+            snap["state"] = serde_json::json!(*shared.status.lock().unwrap());
+            snap["advanced_mode"] =
+                serde_json::json!(shared.advanced_mode.load(Ordering::Relaxed));
+            snap["private_mode"] =
+                serde_json::json!(shared.private_mode.load(Ordering::Relaxed));
+            snap["nectar_link"] = nectar::nectar_health_summary();
+            snap["timers"] = serde_json::json!(shared.timer_mgr.lock().unwrap().list_timers());
+            let body = snap.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    });
+}
+
+fn is_human_assistant_reply(content: &str) -> bool {
+    let t = content.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("command exited with code")
+        || lower.starts_with("created at:")
+        || lower.starts_with("showing lines")
+        || lower.starts_with("tool is running")
+        || lower.starts_with("at line:1")
+        || lower.starts_with("select-string")
+        || lower.starts_with("fatal:")
+        || lower.starts_with("error:")
+        || lower.starts_with("get-content")
+    {
+        return false;
+    }
+    true
+}
+
+fn clean_summary_for_speech(raw: &str) -> String {
+    let mut clean = String::new();
+    let mut in_code = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || t.is_empty() || t.starts_with('#') || t.starts_with('|') || t.starts_with("Created At:") || t.starts_with("Completed At:") {
+            continue;
+        }
+        clean.push_str(t);
+        clean.push(' ');
+        if clean.len() >= 240 {
+            break;
+        }
+    }
+    let res = clean.trim();
+    if res.is_empty() {
+        "The requested changes and tasks have been completed.".to_string()
+    } else {
+        res.to_string()
+    }
+}
+
+fn find_newest_transcript(brain_root: &Path) -> Option<PathBuf> {
+    if !brain_root.exists() {
+        return None;
+    }
+    let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
+    if let Ok(entries) = std::fs::read_dir(brain_root) {
+        for entry in entries.flatten() {
+            let t_path = entry.path().join(".system_generated\\logs\\transcript.jsonl");
+            if t_path.exists() {
+                if let Ok(meta) = t_path.metadata() {
+                    if let Ok(mod_time) = meta.modified() {
+                        if newest.as_ref().map_or(true, |(_, m)| mod_time > *m) {
+                            newest = Some((t_path, mod_time));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    newest.map(|(p, _)| p)
+}
+
+fn start_antigravity_watcher(shared: Arc<SharedState>, base: &Path) {
+    let base_clone = base.to_path_buf();
+    std::thread::spawn(move || {
+        let brain_root = PathBuf::from(r"C:\Users\Gourav\.gemini\antigravity\brain");
+        let mut last_announced_step: u64 = 0;
+        let mut last_file_size: u64 = 0;
+        let mut last_active_path: Option<PathBuf> = None;
+        let mut stable_turn_count = 0;
+
+        if let Some(p) = find_newest_transcript(&brain_root) {
+            if let Ok(meta) = p.metadata() {
+                last_file_size = meta.len();
+            }
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                for line in content.lines().rev().take(10) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        if let Some(idx) = v["step_index"].as_u64() {
+                            last_announced_step = idx;
+                            break;
+                        }
+                    }
+                }
+            }
+            last_active_path = Some(p);
+        }
+
+        loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            if shared.stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let current_path = match find_newest_transcript(&brain_root) {
+                Some(p) => p,
+                None => continue,
+            };
+
+            let meta = match current_path.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+
+            let cur_size = meta.len();
+            if Some(&current_path) != last_active_path.as_ref() {
+                last_active_path = Some(current_path.clone());
+                last_file_size = cur_size;
+                stable_turn_count = 0;
+                // Seed last_announced_step with current file's latest step so historical steps are ignored
+                if let Ok(f) = std::fs::File::open(&current_path) {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut reader = f;
+                    let seek_start = cur_size.saturating_sub(8192);
+                    let _ = reader.seek(SeekFrom::Start(seek_start));
+                    let mut buf = Vec::new();
+                    let _ = reader.read_to_end(&mut buf);
+                    let text = String::from_utf8_lossy(&buf);
+                    for line in text.lines().rev() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                            if let Some(idx) = v["step_index"].as_u64() {
+                                last_announced_step = idx;
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if cur_size > last_file_size {
+                last_file_size = cur_size;
+                stable_turn_count = 0;
+                continue;
+            }
+
+            // File size unchanged: check if turn has settled (2 polling cycles = ~3.0s idle)
+            stable_turn_count += 1;
+            if stable_turn_count == 2 {
+                if let Ok(f) = std::fs::File::open(&current_path) {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut reader = f;
+                    let seek_start = cur_size.saturating_sub(8192);
+                    let _ = reader.seek(SeekFrom::Start(seek_start));
+                    let mut buf = Vec::new();
+                    let _ = reader.read_to_end(&mut buf);
+                    let text = String::from_utf8_lossy(&buf);
+
+                    let mut candidate_step: Option<(u64, String)> = None;
+                    for line in text.lines().rev() {
+                        let t = line.trim();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+                            if v["source"] == "MODEL" {
+                                let step_idx = v["step_index"].as_u64().unwrap_or(0);
+                                if step_idx > last_announced_step {
+                                    let has_tools = v.get("tool_calls").and_then(|tc| tc.as_array()).map_or(false, |a| !a.is_empty());
+                                    if !has_tools {
+                                        let raw_content = v["content"].as_str().unwrap_or("");
+                                        if is_human_assistant_reply(raw_content) {
+                                            candidate_step = Some((step_idx, raw_content.to_string()));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((idx, content)) = candidate_step {
+                        last_announced_step = idx;
+                        let speech_summary = clean_summary_for_speech(&content);
+                        log_line(&base_clone, &format!("Detected completed Antigravity prompt (step {}): {}", idx, speech_summary));
+                        shared.pending_announcements.lock().unwrap().push_back(AntigravityNotification {
+                            summary: speech_summary,
+                            question: "Antigravity has finished your prompt. Would you like to hear what was done?".to_string(),
+                            details: content,
+                        });
+                    }
+                }
             }
         }
     });
@@ -223,6 +518,39 @@ fn normalize_peak(samples: &[f32]) -> Vec<f32> {
         .iter()
         .map(|&s| (s * gain).clamp(-0.98, 0.98))
         .collect()
+}
+
+fn handle_interactive_followup(
+    prompt_text: &str,
+    mic_rx: &std::sync::mpsc::Receiver<Vec<f32>>,
+    agc: &mut SoftMicAgc,
+    piper_exe: &str,
+    ryan_onnx: &str,
+    base: &Path,
+    priv_on: bool,
+    spotter: &mut VoskWakeSpotter,
+    groq_key: &str,
+    update_status: &dyn Fn(&str),
+) -> Option<String> {
+    update_status("speaking");
+    let _ = speak_piper_ryan(piper_exe, ryan_onnx, prompt_text);
+    drain_mic(mic_rx, Duration::from_millis(480));
+
+    update_status("interactive listening");
+    if let Some(samples) = record_command_raw_opts(mic_rx, agc, 7, 2, None) {
+        let text = if priv_on {
+            spotter.transcribe_offline_f32(&samples).unwrap_or_default()
+        } else {
+            let wav = floats_to_wav16k(&samples);
+            groq_stt(groq_key, &wav).unwrap_or_default()
+        };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            log_line(base, &format!("User [Interactive]: {}", trimmed));
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
@@ -253,7 +581,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         .cloned()
         .unwrap_or_else(|| "server".into());
 
-    let mut brain = JarvisBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token));
+    let mut brain = JarvisBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token))
+        .with_timer_mgr(shared.timer_mgr.clone());
     let wake_chime = build_chime_samples(587.33, 880.00);
     let done_chime = build_chime_samples(659.25, 440.00);
     let soft_pip = build_soft_pip();
@@ -304,6 +633,131 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     "listening"
                 }
             };
+
+            // 1. Check expired timers
+            let expired_timers = shared.timer_mgr.lock().unwrap().poll_expired();
+            for timer in expired_timers {
+                log_line(base, &format!("Timer '{}' ({}s) EXPIRED!", timer.label, timer.duration_secs));
+                let _ = play_f32_wasapi(&wake_chime, 44100);
+                let _ = play_f32_wasapi(&soft_pip, 44100);
+                let msg = if timer.is_reminder {
+                    format!("Reminder: {}. Would you like me to dismiss it or add more time?", timer.label)
+                } else {
+                    format!("Your {} timer is up! Would you like me to dismiss it or add more time?", timer.label)
+                };
+                if let Some(reply) = handle_interactive_followup(
+                    &msg,
+                    &mic.rx,
+                    &mut agc,
+                    &piper_exe,
+                    &ryan_onnx,
+                    base,
+                    priv_on,
+                    &mut spotter,
+                    &groq_key,
+                    &update_status,
+                ) {
+                    let lower = reply.to_ascii_lowercase();
+                    if lower.contains("dismiss") || lower.contains("stop") || lower.contains("cancel") || lower.contains("okay") || lower.contains("thank") || lower.contains("got it") {
+                        update_status("speaking");
+                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Timer dismissed.");
+                        drain_mic(&mic.rx, Duration::from_millis(480));
+                    } else if lower.contains("add") || lower.contains("snooze") || lower.contains("more") {
+                        let extra_secs = timer::extract_duration_seconds(&lower).unwrap_or(300);
+                        let (_, conf) = shared.timer_mgr.lock().unwrap().add_timer(extra_secs, &timer.label, timer.is_reminder);
+                        update_status("speaking");
+                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &conf);
+                        drain_mic(&mic.rx, Duration::from_millis(480));
+                    } else if let Ok(brain_reply) = brain.ask(&reply) {
+                        update_status("speaking");
+                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &brain_reply);
+                        drain_mic(&mic.rx, Duration::from_millis(480));
+                    }
+                }
+                last_tts_end = Instant::now();
+                update_status(standby_label());
+            }
+
+            // 2. Check pending Antigravity task completion announcements
+            let maybe_notif = shared.pending_announcements.lock().unwrap().pop_front();
+            if let Some(notif) = maybe_notif {
+                log_line(base, &format!("Antigravity task completion alert: {}", notif.summary));
+                let _ = play_f32_wasapi(&wake_chime, 44100);
+                let question = if notif.question.is_empty() {
+                    "Antigravity has finished your prompt. Would you like to hear what was done?".to_string()
+                } else {
+                    notif.question.clone()
+                };
+
+                if let Some(user_resp) = handle_interactive_followup(
+                    &question,
+                    &mic.rx,
+                    &mut agc,
+                    &piper_exe,
+                    &ryan_onnx,
+                    base,
+                    priv_on,
+                    &mut spotter,
+                    &groq_key,
+                    &update_status,
+                ) {
+                    let lower = user_resp.to_ascii_lowercase();
+                    let is_yes = [
+                        "yes", "yeah", "sure", "tell me", "what is it", "what did it do",
+                        "read it", "go ahead", "okay", "ok", "yep", "please", "absolutely", "show me", "hear"
+                    ].iter().any(|c| lower.contains(c));
+
+                    let is_no = [
+                        "no", "not now", "later", "skip", "dismiss", "stop", "never mind", "cancel"
+                    ].iter().any(|c| lower.contains(c));
+
+                    if is_yes {
+                        update_status("speaking");
+                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &notif.summary);
+                        drain_mic(&mic.rx, Duration::from_millis(480));
+
+                        let opinion_prompt = "What do you think of this result, or would you like to make any changes?";
+                        if let Some(opinion_resp) = handle_interactive_followup(
+                            opinion_prompt,
+                            &mic.rx,
+                            &mut agc,
+                            &piper_exe,
+                            &ryan_onnx,
+                            base,
+                            priv_on,
+                            &mut spotter,
+                            &groq_key,
+                            &update_status,
+                        ) {
+                            let lower_op = opinion_resp.to_ascii_lowercase();
+                            let is_satisfied = [
+                                "good", "great", "awesome", "perfect", "nice", "looks good", "sounds good",
+                                "thanks", "thank you", "cool", "fine", "no that's all", "nothing", "all good"
+                            ].iter().any(|c| lower_op.contains(c));
+
+                            if is_satisfied && !lower_op.contains("but") && !lower_op.contains("instead") {
+                                update_status("speaking");
+                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Glad to hear that, Gourav! I'm on standby whenever you need me.");
+                                drain_mic(&mic.rx, Duration::from_millis(480));
+                            } else if let Ok(brain_reply) = brain.ask(&opinion_resp) {
+                                update_status("speaking");
+                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &brain_reply);
+                                drain_mic(&mic.rx, Duration::from_millis(480));
+                            }
+                        }
+                    } else if is_no {
+                        update_status("speaking");
+                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Understood. Let me know when you're ready.");
+                        drain_mic(&mic.rx, Duration::from_millis(480));
+                    } else if let Ok(brain_reply) = brain.ask(&user_resp) {
+                        update_status("speaking");
+                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &brain_reply);
+                        drain_mic(&mic.rx, Duration::from_millis(480));
+                    }
+                }
+                last_tts_end = Instant::now();
+                update_status(standby_label());
+            }
 
             if adv_on {
                 pre_buf.clear();
@@ -463,7 +917,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     .take(30)
                     .map(|(_, r)| *r)
                     .fold(0.0f32, f32::max);
-                if max_rms < (agc.baseline_raw_rms * 1.25).max(0.0008) {
+                if max_rms < (agc.baseline_raw_rms * 1.35).max(0.0010) {
                     log_line(
                         base,
                         &format!(
@@ -829,6 +1283,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(9877);
 
+    let timer_mgr = Arc::new(Mutex::new(TimerManager::new()));
     let shared = Arc::new(SharedState {
         status: Mutex::new("starting".into()),
         mic_name: Mutex::new("detecting...".into()),
@@ -840,10 +1295,13 @@ fn main() {
         base_dir: base_dir.clone(),
         ha_url,
         hwnd: Mutex::new(0),
+        timer_mgr: timer_mgr.clone(),
+        pending_announcements: Mutex::new(VecDeque::new()),
     });
 
     let _ = GLOBAL_STATE.set(shared.clone());
     start_health_http(http_port, shared.clone());
+    start_antigravity_watcher(shared.clone(), &base_dir);
 
     let shared_worker = shared.clone();
     std::thread::spawn(move || voice_worker(shared_worker, env));
@@ -1262,5 +1720,67 @@ mod tests {
             "Unexpected offline Vosk transcript: {:?}",
             offline_txt
         );
+    }
+
+    #[test]
+    fn test_timers_and_antigravity_notifications() {
+        let env = load_env(&PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas\.env"));
+        let ha = HaClient::new("http://127.0.0.1:8123".into(), "".into());
+        let timer_mgr = Arc::new(Mutex::new(TimerManager::new()));
+        let mut brain = JarvisBrain::new(env["GROQ_API_KEY"].clone(), ha).with_timer_mgr(timer_mgr.clone());
+
+        // 1. Test "Can you set a timer for 5 minutes please?"
+        let r1 = brain.ask("Can you set a timer for 5 minutes please?").expect("timer set failed");
+        assert_eq!(brain.last_backend, "local-timer");
+        assert!(r1.contains("Timer set for 5 minutes"));
+        assert_eq!(timer_mgr.lock().unwrap().timers.len(), 1);
+
+        // 2. Test "Can you remind me after 5 minutes?"
+        let r2 = brain.ask("Can you remind me after 5 minutes?").expect("reminder set failed");
+        assert_eq!(brain.last_backend, "local-timer");
+        assert!(r2.contains("Reminder set for 5 minutes"));
+        assert_eq!(timer_mgr.lock().unwrap().timers.len(), 2);
+
+        // 3. Test status check
+        let r3 = brain.ask("How much time is left on my timer?").expect("status failed");
+        assert_eq!(brain.last_backend, "local-timer");
+        assert!(r3.contains("remaining"));
+
+        // 4. Test cancel timer
+        let r4 = brain.ask("Cancel the timer").expect("cancel failed");
+        assert_eq!(brain.last_backend, "local-timer");
+        assert!(r4.contains("Cancelled"));
+
+        // 5. Test summary cleaning for speech
+        let raw_md = "```json\n{\"test\": 1}\n```\n# Header\nThis is the completed task. Everything is working smoothly.\n```rust\nfn main() {}\n```";
+        let cleaned = clean_summary_for_speech(raw_md);
+        assert!(!cleaned.contains("```"));
+        assert!(!cleaned.contains("# Header"));
+        assert!(cleaned.contains("completed task"));
+
+        // 6. Test notification queuing
+        let shared = Arc::new(SharedState {
+            status: Mutex::new("listening".into()),
+            mic_name: Mutex::new("mic".into()),
+            last_backend: Mutex::new("groq".into()),
+            stop: AtomicBool::new(false),
+            manual_trigger: AtomicBool::new(false),
+            advanced_mode: AtomicBool::new(false),
+            private_mode: AtomicBool::new(false),
+            base_dir: PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas"),
+            ha_url: "".into(),
+            hwnd: Mutex::new(0),
+            timer_mgr: timer_mgr.clone(),
+            pending_announcements: Mutex::new(VecDeque::new()),
+        });
+
+        shared.pending_announcements.lock().unwrap().push_back(AntigravityNotification {
+            summary: "Done updating Jarvis.".into(),
+            question: "Would you like to hear what was done?".into(),
+            details: "".into(),
+        });
+        assert_eq!(shared.pending_announcements.lock().unwrap().len(), 1);
+        let popped = shared.pending_announcements.lock().unwrap().pop_front().unwrap();
+        assert_eq!(popped.summary, "Done updating Jarvis.");
     }
 }
