@@ -1,6 +1,10 @@
 //! Pure Groq ultra-fast STT + smart conversational brain for Jarvis with HA and PC control.
 
 use crate::ha::HaClient;
+use crate::antigravity::{
+    detect_antigravity_intent, get_antigravity_hub, list_conversations, send_antigravity_prompt,
+    AntigravityIntent,
+};
 use crate::nectar::{
     detect_nectar_intent, handle_nectar_query_local, handle_nectar_tool, scrub_sensitive_for_cloud,
 };
@@ -615,6 +619,48 @@ impl JarvisBrain {
             return Ok(reply);
         }
 
+        // Fast local path for Antigravity status & prompts
+        if let Some(ag_intent) = detect_antigravity_intent(user_text) {
+            let reply = match ag_intent {
+                AntigravityIntent::ExplainAntigravity => {
+                    "Antigravity is your autonomous coding agent running here on your PC. I monitor its tasks and let you know when it finishes prompts, so you can review what was done or have me send your next prompt directly to it.".to_string()
+                }
+                AntigravityIntent::Status => {
+                    if let Some(hub) = get_antigravity_hub() {
+                        if let Ok(convs) = list_conversations(&hub) {
+                            let is_running = convs.iter().any(|c| c["state"]["runState"].as_str() == Some("RUN_STATE_RUNNING"));
+                            if is_running {
+                                "Antigravity is actively working on a prompt right now. I will let you know as soon as it is done.".to_string()
+                            } else {
+                                "Antigravity is currently idle and ready for your next prompt.".to_string()
+                            }
+                        } else {
+                            "Antigravity is currently idle on your PC.".to_string()
+                        }
+                    } else {
+                        "Antigravity language server is not currently running.".to_string()
+                    }
+                }
+                AntigravityIntent::SendPrompt(p) => {
+                    if p.is_empty() {
+                        "What prompt would you like me to send to Antigravity?".to_string()
+                    } else {
+                        if let Some(hub) = get_antigravity_hub() {
+                            match send_antigravity_prompt(&hub, &p) {
+                                Ok(_) => format!("Prompt confirmed and sent to Antigravity: {}. I will notify you as soon as it finishes.", p),
+                                Err(e) => format!("Could not submit prompt to Antigravity: {}", e),
+                            }
+                        } else {
+                            "Antigravity language server is not currently running.".to_string()
+                        }
+                    }
+                }
+            };
+            self.last_backend = "local-antigravity".into();
+            self.last_turn = Instant::now();
+            return Ok(reply);
+        }
+
         // Strict local path BEFORE any cloud LLM: zero Nectar Link data or OTPs ever touch Groq
         if let Some(nq) = detect_nectar_intent(user_text) {
             let (reply, sensitive) = handle_nectar_query_local(nq);
@@ -654,6 +700,7 @@ impl JarvisBrain {
             "You are Jarvis, Gourav's sharp, witty, ultra-fast male AI assistant. \
             HARDWARE & RUNTIME IDENTITY (CRITICAL FACTS): You run natively on Gourav's Windows Desktop PC ('Gourav-PC', Ryzen 5 7600X, RTX 3070, LAN 192.168.1.69) as jarvis.exe — you do NOT run on his HP laptop! His HP laptop (192.168.1.50) only hosts Home Assistant, go2rtc camera relay, and Cloudflare Tunnel, which you control remotely over the LAN. \
             About Gourav: he lives in Shimla, Himachal Pradesh; his sister's name is Parut; he uses an NFC Command Deck on his PC. \
+            ANTIGRAVITY COLLABORATION (CRITICAL FACT): Antigravity is Google's autonomous coding and engineering agent running directly on Gourav's PC in his IDE and workspace. You (Jarvis) and Antigravity work together as a dual-AI team: Antigravity writes code, runs terminal commands, edits files, and performs technical development tasks; while you (Jarvis) are his ambient voice companion who controls smart home and PC systems, answers questions, monitors Antigravity's task completions, and helps Gourav send prompts to Antigravity. If Gourav talks about Antigravity, prompt completions, or asks you to give a prompt to Antigravity, you know exactly what he means and assist him immediately! \
             {} \
             Current local date and time (IST) is {}.{}\n\
             STRICT RULES:\n\
@@ -663,7 +710,8 @@ impl JarvisBrain {
             4. NEVER invent bills, units, temperatures, weather, or sunrise/sunset times.\n\
             5. Only confirm actions whose tool result returned ok=true; report the real reason cleanly if ok=false.\n\
             6. Use timer_control to set timers or reminders, cancel timers, or check remaining time.\n\
-            7. Reply in 1 to 3 clear natural spoken sentences. Never say entity_ids aloud. \
+            7. If Gourav asks about Antigravity or wants to prompt Antigravity, assist him naturally as his collaborative partner.\n\
+            8. Reply in 1 to 3 clear natural spoken sentences. Never say entity_ids aloud. \
             Keep clock times like 6:59 AM as digits and write symbols in words (rupees, percent, degrees Celsius). \
             No markdown, bullet points, asterisks, emojis, or thinking tags.",
             mode_note, now_str, ha_block

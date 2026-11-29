@@ -3,6 +3,7 @@
 //! wake words, continuous live Advanced Conversation Mode, speaker self-echo cancellation,
 //! PC telemetry server (:9877), Home Assistant bridge, and safe Windows PC control.
 
+mod antigravity;
 mod audio;
 mod brain;
 mod ha;
@@ -313,196 +314,62 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
     });
 }
 
-fn is_human_assistant_reply(content: &str) -> bool {
-    let t = content.trim();
-    if t.is_empty() {
-        return false;
-    }
-    let lower = t.to_ascii_lowercase();
-    if lower.starts_with("command exited with code")
-        || lower.starts_with("created at:")
-        || lower.starts_with("showing lines")
-        || lower.starts_with("tool is running")
-        || lower.starts_with("at line:1")
-        || lower.starts_with("select-string")
-        || lower.starts_with("fatal:")
-        || lower.starts_with("error:")
-        || lower.starts_with("get-content")
-    {
-        return false;
-    }
-    true
-}
-
-fn clean_summary_for_speech(raw: &str) -> String {
-    let mut clean = String::new();
-    let mut in_code = false;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.starts_with("```") {
-            in_code = !in_code;
-            continue;
-        }
-        if in_code || t.is_empty() || t.starts_with('#') || t.starts_with('|') || t.starts_with("Created At:") || t.starts_with("Completed At:") {
-            continue;
-        }
-        clean.push_str(t);
-        clean.push(' ');
-        if clean.len() >= 240 {
-            break;
-        }
-    }
-    let res = clean.trim();
-    if res.is_empty() {
-        "The requested changes and tasks have been completed.".to_string()
-    } else {
-        res.to_string()
-    }
-}
-
-fn find_newest_transcript(brain_root: &Path) -> Option<PathBuf> {
-    if !brain_root.exists() {
-        return None;
-    }
-    let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
-    if let Ok(entries) = std::fs::read_dir(brain_root) {
-        for entry in entries.flatten() {
-            let t_path = entry.path().join(".system_generated\\logs\\transcript.jsonl");
-            if t_path.exists() {
-                if let Ok(meta) = t_path.metadata() {
-                    if let Ok(mod_time) = meta.modified() {
-                        if newest.as_ref().map_or(true, |(_, m)| mod_time > *m) {
-                            newest = Some((t_path, mod_time));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    newest.map(|(p, _)| p)
-}
+pub use antigravity::{clean_summary_for_speech, is_human_assistant_reply};
 
 fn start_antigravity_watcher(shared: Arc<SharedState>, base: &Path) {
     let base_clone = base.to_path_buf();
     std::thread::spawn(move || {
-        let brain_root = PathBuf::from(r"C:\Users\Gourav\.gemini\antigravity\brain");
-        let mut last_announced_step: u64 = 0;
-        let mut last_file_size: u64 = 0;
-        let mut last_active_path: Option<PathBuf> = None;
-        let mut stable_turn_count = 0;
-
-        if let Some(p) = find_newest_transcript(&brain_root) {
-            if let Ok(meta) = p.metadata() {
-                last_file_size = meta.len();
-            }
-            if let Ok(content) = std::fs::read_to_string(&p) {
-                for line in content.lines().rev().take(10) {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                        if let Some(idx) = v["step_index"].as_u64() {
-                            last_announced_step = idx;
-                            break;
-                        }
-                    }
-                }
-            }
-            last_active_path = Some(p);
-        }
+        let mut known_states: HashMap<String, String> = HashMap::new();
+        let mut initialized = false;
 
         loop {
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(Duration::from_millis(2000));
             if shared.stop.load(Ordering::Relaxed) {
                 break;
             }
 
-            let current_path = match find_newest_transcript(&brain_root) {
-                Some(p) => p,
+            let hub = match antigravity::get_antigravity_hub() {
+                Some(h) => h,
                 None => continue,
             };
 
-            let meta = match current_path.metadata() {
-                Ok(m) => m,
+            let convs = match antigravity::list_conversations(&hub) {
+                Ok(c) => c,
                 Err(_) => continue,
             };
 
-            let cur_size = meta.len();
-            if Some(&current_path) != last_active_path.as_ref() {
-                last_active_path = Some(current_path.clone());
-                last_file_size = cur_size;
-                stable_turn_count = 0;
-                // Seed last_announced_step with current file's latest step so historical steps are ignored
-                if let Ok(f) = std::fs::File::open(&current_path) {
-                    use std::io::{Read, Seek, SeekFrom};
-                    let mut reader = f;
-                    let seek_start = cur_size.saturating_sub(8192);
-                    let _ = reader.seek(SeekFrom::Start(seek_start));
-                    let mut buf = Vec::new();
-                    let _ = reader.read_to_end(&mut buf);
-                    let text = String::from_utf8_lossy(&buf);
-                    for line in text.lines().rev() {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                            if let Some(idx) = v["step_index"].as_u64() {
-                                last_announced_step = idx;
-                                break;
-                            }
-                        }
-                    }
+            for conv in convs {
+                let id = match conv["id"].as_str() {
+                    Some(s) => s.to_string(),
+                    None => continue,
+                };
+                let run_state = conv["runState"].as_str().unwrap_or("").to_string();
+
+                if !initialized {
+                    known_states.insert(id, run_state);
+                    continue;
                 }
-                continue;
-            }
 
-            if cur_size > last_file_size {
-                last_file_size = cur_size;
-                stable_turn_count = 0;
-                continue;
-            }
+                let prev_state = known_states.get(&id).cloned().unwrap_or_default();
+                if prev_state == "RUN_STATE_RUNNING" && run_state == "RUN_STATE_IDLE" {
+                    log_line(&base_clone, &format!("Antigravity prompt completed for conversation {}", id));
+                    // Allow 500ms for transcript to flush to disk
+                    std::thread::sleep(Duration::from_millis(500));
+                    let summary = antigravity::extract_last_assistant_text(&id)
+                        .unwrap_or_else(|| "Antigravity has finished your prompt.".to_string());
 
-            // File size unchanged: check if turn has settled (2 polling cycles = ~3.0s idle)
-            stable_turn_count += 1;
-            if stable_turn_count == 2 {
-                if let Ok(f) = std::fs::File::open(&current_path) {
-                    use std::io::{Read, Seek, SeekFrom};
-                    let mut reader = f;
-                    let seek_start = cur_size.saturating_sub(8192);
-                    let _ = reader.seek(SeekFrom::Start(seek_start));
-                    let mut buf = Vec::new();
-                    let _ = reader.read_to_end(&mut buf);
-                    let text = String::from_utf8_lossy(&buf);
-
-                    let mut candidate_step: Option<(u64, String)> = None;
-                    for line in text.lines().rev() {
-                        let t = line.trim();
-                        if t.is_empty() {
-                            continue;
-                        }
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
-                            if v["source"] == "MODEL" {
-                                let step_idx = v["step_index"].as_u64().unwrap_or(0);
-                                if step_idx > last_announced_step {
-                                    let has_tools = v.get("tool_calls").and_then(|tc| tc.as_array()).map_or(false, |a| !a.is_empty());
-                                    if !has_tools {
-                                        let raw_content = v["content"].as_str().unwrap_or("");
-                                        if is_human_assistant_reply(raw_content) {
-                                            candidate_step = Some((step_idx, raw_content.to_string()));
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some((idx, content)) = candidate_step {
-                        last_announced_step = idx;
-                        let speech_summary = clean_summary_for_speech(&content);
-                        log_line(&base_clone, &format!("Detected completed Antigravity prompt (step {}): {}", idx, speech_summary));
-                        shared.pending_announcements.lock().unwrap().push_back(AntigravityNotification {
-                            summary: speech_summary,
-                            question: "Antigravity has finished your prompt. Would you like to hear what was done?".to_string(),
-                            details: content,
-                        });
-                    }
+                    log_line(&base_clone, &format!("Antigravity completion notification: {}", summary));
+                    shared.pending_announcements.lock().unwrap().push_back(AntigravityNotification {
+                        summary,
+                        question: "Antigravity has finished your prompt. Would you like to hear what was done?".to_string(),
+                        details: id.clone(),
+                    });
                 }
+
+                known_states.insert(id, run_state);
             }
+
+            initialized = true;
         }
     });
 }
@@ -716,9 +583,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &notif.summary);
                         drain_mic(&mic.rx, Duration::from_millis(480));
 
-                        let opinion_prompt = "What do you think of this result, or would you like to make any changes?";
-                        if let Some(opinion_resp) = handle_interactive_followup(
-                            opinion_prompt,
+                        let next_prompt_question = "What prompt would you like me to give to Antigravity next?";
+                        if let Some(prompt_resp) = handle_interactive_followup(
+                            next_prompt_question,
                             &mic.rx,
                             &mut agc,
                             &piper_exe,
@@ -729,20 +596,73 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                             &groq_key,
                             &update_status,
                         ) {
-                            let lower_op = opinion_resp.to_ascii_lowercase();
-                            let is_satisfied = [
-                                "good", "great", "awesome", "perfect", "nice", "looks good", "sounds good",
-                                "thanks", "thank you", "cool", "fine", "no that's all", "nothing", "all good"
-                            ].iter().any(|c| lower_op.contains(c));
+                            let lower_pr = prompt_resp.to_ascii_lowercase();
+                            let is_nothing = [
+                                "no", "nothing", "none", "that's all", "that is all", "all good",
+                                "looks good", "sounds good", "thanks", "thank you", "cool", "fine", "never mind", "skip"
+                            ].iter().any(|c| lower_pr == *c || lower_pr == format!("{}.", c) || lower_pr.starts_with(c));
 
-                            if is_satisfied && !lower_op.contains("but") && !lower_op.contains("instead") {
+                            if is_nothing && !lower_pr.contains("prompt") && !lower_pr.contains("run") && !lower_pr.contains("fix") && !lower_pr.contains("do") {
                                 update_status("speaking");
-                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Glad to hear that, Gourav! I'm on standby whenever you need me.");
+                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Understood, Gourav! I'll stand by whenever you need me.");
                                 drain_mic(&mic.rx, Duration::from_millis(480));
-                            } else if let Ok(brain_reply) = brain.ask(&opinion_resp) {
-                                update_status("speaking");
-                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &brain_reply);
-                                drain_mic(&mic.rx, Duration::from_millis(480));
+                            } else {
+                                let clean_prompt = antigravity::clean_user_prompt(&prompt_resp);
+                                if clean_prompt.is_empty() {
+                                    update_status("speaking");
+                                    let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "I didn't catch that. Let me know when you'd like to try again.");
+                                    drain_mic(&mic.rx, Duration::from_millis(480));
+                                } else {
+                                    let confirm_question = format!(
+                                        "You want me to prompt Antigravity with: {}. Should I confirm and send this?",
+                                        clean_prompt
+                                    );
+                                    if let Some(confirm_resp) = handle_interactive_followup(
+                                        &confirm_question,
+                                        &mic.rx,
+                                        &mut agc,
+                                        &piper_exe,
+                                        &ryan_onnx,
+                                        base,
+                                        priv_on,
+                                        &mut spotter,
+                                        &groq_key,
+                                        &update_status,
+                                    ) {
+                                        let lower_conf = confirm_resp.to_ascii_lowercase();
+                                        let conf_yes = [
+                                            "yes", "yeah", "confirm", "send", "sure", "do it", "go ahead", "okay", "ok", "please"
+                                        ].iter().any(|c| lower_conf.contains(c));
+                                        let conf_no = [
+                                            "no", "don't", "cancel", "stop", "never mind", "nope"
+                                        ].iter().any(|c| lower_conf.contains(c));
+
+                                        if conf_yes && !conf_no {
+                                            if let Some(hub) = antigravity::get_antigravity_hub() {
+                                                match antigravity::send_antigravity_prompt(&hub, &clean_prompt) {
+                                                    Ok(_) => {
+                                                        update_status("speaking");
+                                                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Prompt confirmed and sent to Antigravity! I'll notify you as soon as it's done.");
+                                                        drain_mic(&mic.rx, Duration::from_millis(480));
+                                                    }
+                                                    Err(e) => {
+                                                        update_status("speaking");
+                                                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &format!("Could not send prompt to Antigravity: {}", e));
+                                                        drain_mic(&mic.rx, Duration::from_millis(480));
+                                                    }
+                                                }
+                                            } else {
+                                                update_status("speaking");
+                                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Antigravity language server is not currently reachable.");
+                                                drain_mic(&mic.rx, Duration::from_millis(480));
+                                            }
+                                        } else {
+                                            update_status("speaking");
+                                            let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Cancelled. I won't send anything to Antigravity.");
+                                            drain_mic(&mic.rx, Duration::from_millis(480));
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else if is_no {
