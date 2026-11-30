@@ -260,6 +260,8 @@ fn collect_curated_apps() -> BTreeMap<String, (String, Option<String>)> {
     insert(&mut map, "chrome", "chrome.exe".into(), None);
     insert(&mut map, "youtube", brave_exe.clone(), Some("https://www.youtube.com".into()));
     insert(&mut map, "youtube.com", brave_exe.clone(), Some("https://www.youtube.com".into()));
+    insert(&mut map, "youtube music", brave_exe.clone(), Some("https://music.youtube.com".into()));
+    insert(&mut map, "yt music", brave_exe.clone(), Some("https://music.youtube.com".into()));
     insert(&mut map, "google", brave_exe.clone(), Some("https://www.google.com".into()));
     insert(&mut map, "github", brave_exe.clone(), Some("https://github.com".into()));
     insert(&mut map, "reddit", brave_exe.clone(), Some("https://reddit.com".into()));
@@ -1012,6 +1014,12 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             } else {
                 shell_open(&url, None)
             };
+            if val == "play" || val == "resume" {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(2500));
+                    tap_vk(VK_MEDIA_PLAY_PAUSE, 1);
+                });
+            }
             match res {
                 Ok(()) => json!({"ok": true, "action": "open_url", "url": url}),
                 Err(e) => json!({"ok": false, "error": e}),
@@ -1022,7 +1030,14 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                 return json!({"ok": false, "error": "Empty search query."});
             }
             let url = format!("https://www.google.com/search?q={}", url_encode(tgt));
-            match shell_open(&url, None) {
+            let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
+            let res = if brave.exists() {
+                shell_open(&brave.to_string_lossy(), Some(&url))
+            } else {
+                shell_open(&url, None)
+            };
+            match res {
                 Ok(()) => json!({"ok": true, "action": "web_search", "query": tgt}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
@@ -1032,8 +1047,21 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                 return json!({"ok": false, "error": "Empty YouTube query."});
             }
             let url = format!("https://www.youtube.com/results?search_query={}", url_encode(tgt));
-            match shell_open(&url, None) {
-                Ok(()) => json!({"ok": true, "action": "youtube_search", "query": tgt}),
+            let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
+            let res = if brave.exists() {
+                shell_open(&brave.to_string_lossy(), Some(&url))
+            } else {
+                shell_open(&url, None)
+            };
+            if val == "play" || val == "resume" {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(2500));
+                    tap_vk(VK_MEDIA_PLAY_PAUSE, 1);
+                });
+            }
+            match res {
+                Ok(()) => json!({"ok": true, "action": "youtube_search", "query": tgt, "url": url}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
@@ -1220,6 +1248,148 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
     }
 }
 
+pub fn extract_browser_action(norm: &str) -> Option<(String, String)> {
+    let mut clean = norm.trim();
+    // Strip conversational prefixes
+    for prefix in [
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "please ",
+        "jarvis please ",
+        "jarvis ",
+        "you can ",
+        "i want you to ",
+        "go ahead and ",
+    ] {
+        if clean.starts_with(prefix) {
+            clean = clean[prefix.len()..].trim();
+        }
+    }
+    // Strip trailing conversational suffixes
+    for suffix in [
+        " please",
+        " for me",
+        " there",
+        " on my pc",
+        " right now",
+        " now",
+    ] {
+        if clean.ends_with(suffix) {
+            clean = clean[..clean.len() - suffix.len()].trim();
+        }
+    }
+
+    let is_yt = clean.contains("youtube") || clean.contains("youtube.com");
+
+    // 1. YouTube Music / Personalized Music Section
+    if is_yt {
+        let is_personalized_music = clean.contains("some music")
+            || clean.contains("personalized music")
+            || clean.contains("personalized")
+            || clean.contains("music section")
+            || clean.contains("my music")
+            || clean == "open youtube music"
+            || clean == "play music on youtube"
+            || clean == "open youtube and play music"
+            || clean == "open youtube and play some music"
+            || clean.starts_with("open youtube and play some music")
+            || clean.starts_with("open youtube and play music from the music section")
+            || clean.starts_with("play some music on youtube")
+            || clean.starts_with("play music on youtube");
+
+        if is_personalized_music {
+            return Some((
+                "https://music.youtube.com".to_string(),
+                "Opening YouTube Music and starting your personalized music section now.".to_string(),
+            ));
+        }
+    }
+
+    // 2. YouTube Search or Video Search
+    let mut yt_query = None;
+    let mut is_play_action = false;
+
+    if clean.starts_with("open youtube and search for ") {
+        yt_query = Some(clean["open youtube and search for ".len()..].trim());
+    } else if clean.starts_with("open youtube and search a video for ") {
+        yt_query = Some(clean["open youtube and search a video for ".len()..].trim());
+    } else if clean.starts_with("open youtube and search video for ") {
+        yt_query = Some(clean["open youtube and search video for ".len()..].trim());
+    } else if clean.starts_with("open youtube and search a video of ") {
+        yt_query = Some(clean["open youtube and search a video of ".len()..].trim());
+    } else if clean.starts_with("open youtube and search ") {
+        yt_query = Some(clean["open youtube and search ".len()..].trim());
+    } else if clean.starts_with("search a video for ") {
+        let q = clean["search a video for ".len()..].trim();
+        yt_query = Some(q.strip_suffix(" on youtube").unwrap_or(q).trim());
+    } else if clean.starts_with("search a video of ") {
+        let q = clean["search a video of ".len()..].trim();
+        yt_query = Some(q.strip_suffix(" on youtube").unwrap_or(q).trim());
+    } else if clean.starts_with("search video for ") {
+        let q = clean["search video for ".len()..].trim();
+        yt_query = Some(q.strip_suffix(" on youtube").unwrap_or(q).trim());
+    } else if clean.starts_with("search youtube for ") {
+        yt_query = Some(clean["search youtube for ".len()..].trim());
+    } else if clean.starts_with("search on youtube for ") {
+        yt_query = Some(clean["search on youtube for ".len()..].trim());
+    } else if clean.starts_with("search for ") && clean.ends_with(" on youtube") {
+        let q = &clean["search for ".len()..clean.len() - " on youtube".len()];
+        yt_query = Some(q.trim());
+    } else if clean.starts_with("search ") && clean.ends_with(" on youtube") {
+        let q = &clean["search ".len()..clean.len() - " on youtube".len()];
+        yt_query = Some(q.trim());
+    } else if clean.starts_with("play ") && clean.ends_with(" on youtube") {
+        let q = &clean["play ".len()..clean.len() - " on youtube".len()];
+        is_play_action = true;
+        yt_query = Some(q.trim());
+    } else if clean.starts_with("open youtube and play ") {
+        let q = clean["open youtube and play ".len()..].trim();
+        if q != "music" && q != "some music" && q != "my music" {
+            is_play_action = true;
+            yt_query = Some(q);
+        }
+    }
+
+    if let Some(q) = yt_query {
+        let trimmed_q = q.trim();
+        if trimmed_q.is_empty() || trimmed_q == "this" {
+            return Some((
+                "https://www.youtube.com".to_string(),
+                "Opening YouTube for your search now.".to_string(),
+            ));
+        }
+        let url = format!("https://www.youtube.com/results?search_query={}", url_encode(trimmed_q));
+        let reply = if is_play_action {
+            format!("Playing {} on YouTube now.", trimmed_q)
+        } else {
+            format!("Searching YouTube for {} now.", trimmed_q)
+        };
+        return Some((url, reply));
+    }
+
+    // 3. Google Web Search
+    if clean.starts_with("search google for ") {
+        let q = clean["search google for ".len()..].trim();
+        if !q.is_empty() {
+            let url = format!("https://www.google.com/search?q={}", url_encode(q));
+            return Some((url, format!("Searching Google for {} now.", q)));
+        }
+    } else if clean.starts_with("google ") {
+        let q = clean["google ".len()..].trim();
+        if !q.is_empty() && q != "chrome" {
+            let url = format!("https://www.google.com/search?q={}", url_encode(q));
+            return Some((url, format!("Searching Google for {} now.", q)));
+        }
+    }
+
+    None
+}
+
 pub fn detect_pc_intent(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let spaced: String = lower
@@ -1251,6 +1421,15 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
     if padded.contains(" spotify ") && (padded.contains(" resume ") || padded.contains(" play ") || padded.contains(" playing ")) {
         let _ = execute_pc_action("open_app", Some("spotify"), Some("resume"));
         return Some("Spotify is launching now and resuming playback.".to_string());
+    }
+
+    // 2. YouTube Search, Video Search, YouTube Personalized Music & Web Search
+    // e.g. "open youtube and search for interstellar theme", "search a video for quantum computing", "open youtube and play some music"
+    if let Some((url, reply)) = extract_browser_action(&norm) {
+        let is_music = url.contains("music.youtube.com");
+        let val_arg = if is_music { Some("play") } else { None };
+        let _ = execute_pc_action("open_url", Some(&url), val_arg);
+        return Some(reply);
     }
 
     // 2. Open Brave / Default Browser / YouTube / Apps / Sites
@@ -1422,6 +1601,38 @@ mod pc_tests {
         assert_eq!(
             detect_pc_intent("resume playing"),
             Some("Resuming playback.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("open youtube and search for this"),
+            Some("Opening YouTube for your search now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("open youtube and search for interstellar theme"),
+            Some("Searching YouTube for interstellar theme now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("search a video for quantum computing"),
+            Some("Searching YouTube for quantum computing now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("search for cute puppies on youtube"),
+            Some("Searching YouTube for cute puppies now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("open youtube and play some music, and it starts playing music from the music section of my youtube"),
+            Some("Opening YouTube Music and starting your personalized music section now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("open youtube and play some music"),
+            Some("Opening YouTube Music and starting your personalized music section now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("play some music on youtube"),
+            Some("Opening YouTube Music and starting your personalized music section now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("play starboy on youtube"),
+            Some("Playing starboy on YouTube now.".to_string())
         );
     }
 }
