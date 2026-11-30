@@ -410,8 +410,18 @@ pub fn detect_antigravity_intent(text: &str) -> Option<AntigravityIntent> {
         || norm.contains("last result")
         || norm.contains("last task")
         || norm.contains("last output")
+        || norm.contains("last reply")
+        || norm.contains("last response")
         || norm.contains("what was the last prompt")
         || norm.contains("whats the last prompt")
+        || norm.contains("what did antigravity say")
+        || norm.contains("what did it say")
+        || norm.contains("what did antigravity reply")
+        || norm.contains("what was the last antigravity reply")
+        || norm.contains("tell me what antigravity said")
+        || norm.contains("read the last antigravity reply")
+        || norm.contains("read antigravity logs")
+        || norm.contains("read the antigravity logs")
         || norm.contains("antigality wizard")
         || norm.contains("antigravity wizard");
 
@@ -421,21 +431,32 @@ pub fn detect_antigravity_intent(text: &str) -> Option<AntigravityIntent> {
 
     let padded = format!(" {} ", norm);
 
-    // 1. Check for last prompt / last result first
+    // 1. Check for last prompt / last reply / last result first
     if padded.contains(" last prompt ")
         || padded.contains(" last result ")
         || padded.contains(" last task ")
         || padded.contains(" last output ")
+        || padded.contains(" last reply ")
+        || padded.contains(" last response ")
         || padded.contains(" last turn ")
         || padded.contains(" last work ")
         || padded.contains(" what did antigravity do ")
         || padded.contains(" what did it do ")
         || padded.contains(" what did antigravity say ")
+        || padded.contains(" what did antigravity reply ")
         || padded.contains(" what did it say ")
+        || padded.contains(" what did it reply ")
+        || padded.contains(" what was the last antigravity reply ")
+        || padded.contains(" tell me what antigravity said ")
+        || padded.contains(" read the last antigravity reply ")
+        || padded.contains(" read antigravity reply ")
+        || padded.contains(" read antigravity logs ")
+        || padded.contains(" read the antigravity logs ")
+        || padded.contains(" what antigravity said ")
         || padded.contains(" antigality wizard ")
         || padded.contains(" antigravity wizard ")
         || (padded.contains(" last ") && (padded.contains(" antigravity ") || padded.contains(" anti gravity ")))
-        || ((padded.contains(" what was ") || padded.contains(" whats ") || padded.contains(" what is ")) && padded.contains(" prompt "))
+        || ((padded.contains(" what was ") || padded.contains(" whats ") || padded.contains(" what is ")) && (padded.contains(" prompt ") || padded.contains(" reply ") || padded.contains(" response ")))
     {
         return Some(AntigravityIntent::LastPrompt);
     }
@@ -498,6 +519,22 @@ mod tests {
     fn test_detect_antigravity_intent() {
         assert_eq!(
             detect_antigravity_intent("What was the last prompt on antigravity?"),
+            Some(AntigravityIntent::LastPrompt)
+        );
+        assert_eq!(
+            detect_antigravity_intent("what was the last antigravity reply to me"),
+            Some(AntigravityIntent::LastPrompt)
+        );
+        assert_eq!(
+            detect_antigravity_intent("what did antigravity say"),
+            Some(AntigravityIntent::LastPrompt)
+        );
+        assert_eq!(
+            detect_antigravity_intent("tell me what antigravity said"),
+            Some(AntigravityIntent::LastPrompt)
+        );
+        assert_eq!(
+            detect_antigravity_intent("read the last antigravity reply"),
             Some(AntigravityIntent::LastPrompt)
         );
         assert_eq!(

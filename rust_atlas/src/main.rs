@@ -362,12 +362,7 @@ fn start_antigravity_watcher(shared: Arc<SharedState>, base: &Path) {
                     let summary = antigravity::extract_last_assistant_text(&id)
                         .unwrap_or_else(|| "Antigravity has finished your prompt.".to_string());
 
-                    log_line(&base_clone, &format!("Antigravity completion notification: {}", summary));
-                    shared.pending_announcements.lock().unwrap().push_back(AntigravityNotification {
-                        summary,
-                        question: "Antigravity has finished your prompt. Would you like to hear what was done?".to_string(),
-                        details: id.clone(),
-                    });
+                    log_line(&base_clone, &format!("Antigravity prompt completion recorded quietly: {}", summary));
                 }
 
                 known_states.insert(id, run_state);
@@ -549,139 +544,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 update_status(standby_label());
             }
 
-            // 2. Check pending Antigravity task completion announcements
-            let maybe_notif = shared.pending_announcements.lock().unwrap().pop_front();
-            if let Some(notif) = maybe_notif {
-                log_line(base, &format!("Antigravity task completion alert: {}", notif.summary));
-                let _ = play_f32_wasapi(&wake_chime, 44100);
-                let question = if notif.question.is_empty() {
-                    "Antigravity has finished your prompt. Would you like to hear what was done?".to_string()
-                } else {
-                    notif.question.clone()
-                };
 
-                if let Some(user_resp) = handle_interactive_followup(
-                    &question,
-                    &mic.rx,
-                    &mut agc,
-                    &piper_exe,
-                    &ryan_onnx,
-                    base,
-                    priv_on,
-                    &mut spotter,
-                    &groq_key,
-                    &update_status,
-                ) {
-                    let lower = user_resp.to_ascii_lowercase();
-                    let is_yes = [
-                        "yes", "yeah", "sure", "tell me", "what is it", "what did it do",
-                        "read it", "go ahead", "okay", "ok", "yep", "please", "absolutely", "show me", "hear"
-                    ].iter().any(|c| lower.contains(c));
-
-                    let is_no = [
-                        "no", "not now", "later", "skip", "dismiss", "stop", "never mind", "cancel"
-                    ].iter().any(|c| lower.contains(c));
-
-                    if is_yes {
-                        update_status("speaking");
-                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &notif.summary);
-                        drain_mic(&mic.rx, Duration::from_millis(480));
-
-                        let next_prompt_question = "What prompt would you like me to give to Antigravity next?";
-                        if let Some(prompt_resp) = handle_interactive_followup(
-                            next_prompt_question,
-                            &mic.rx,
-                            &mut agc,
-                            &piper_exe,
-                            &ryan_onnx,
-                            base,
-                            priv_on,
-                            &mut spotter,
-                            &groq_key,
-                            &update_status,
-                        ) {
-                            let lower_pr = prompt_resp.to_ascii_lowercase();
-                            let is_nothing = [
-                                "no", "nothing", "none", "that's all", "that is all", "all good",
-                                "looks good", "sounds good", "thanks", "thank you", "cool", "fine", "never mind", "skip"
-                            ].iter().any(|c| lower_pr == *c || lower_pr == format!("{}.", c) || lower_pr.starts_with(c));
-
-                            if is_nothing && !lower_pr.contains("prompt") && !lower_pr.contains("run") && !lower_pr.contains("fix") && !lower_pr.contains("do") {
-                                update_status("speaking");
-                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Understood, Gourav! I'll stand by whenever you need me.");
-                                drain_mic(&mic.rx, Duration::from_millis(480));
-                            } else {
-                                let clean_prompt = antigravity::clean_user_prompt(&prompt_resp);
-                                if clean_prompt.is_empty() {
-                                    update_status("speaking");
-                                    let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "I didn't catch that. Let me know when you'd like to try again.");
-                                    drain_mic(&mic.rx, Duration::from_millis(480));
-                                } else {
-                                    let confirm_question = format!(
-                                        "You want me to prompt Antigravity with: {}. Should I confirm and send this?",
-                                        clean_prompt
-                                    );
-                                    if let Some(confirm_resp) = handle_interactive_followup(
-                                        &confirm_question,
-                                        &mic.rx,
-                                        &mut agc,
-                                        &piper_exe,
-                                        &ryan_onnx,
-                                        base,
-                                        priv_on,
-                                        &mut spotter,
-                                        &groq_key,
-                                        &update_status,
-                                    ) {
-                                        let lower_conf = confirm_resp.to_ascii_lowercase();
-                                        let conf_yes = [
-                                            "yes", "yeah", "confirm", "send", "sure", "do it", "go ahead", "okay", "ok", "please"
-                                        ].iter().any(|c| lower_conf.contains(c));
-                                        let conf_no = [
-                                            "no", "don't", "cancel", "stop", "never mind", "nope"
-                                        ].iter().any(|c| lower_conf.contains(c));
-
-                                        if conf_yes && !conf_no {
-                                            if let Some(hub) = antigravity::get_antigravity_hub() {
-                                                match antigravity::send_antigravity_prompt(&hub, &clean_prompt) {
-                                                    Ok(_) => {
-                                                        update_status("speaking");
-                                                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Prompt confirmed and sent to Antigravity! I'll notify you as soon as it's done.");
-                                                        drain_mic(&mic.rx, Duration::from_millis(480));
-                                                    }
-                                                    Err(e) => {
-                                                        update_status("speaking");
-                                                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &format!("Could not send prompt to Antigravity: {}", e));
-                                                        drain_mic(&mic.rx, Duration::from_millis(480));
-                                                    }
-                                                }
-                                            } else {
-                                                update_status("speaking");
-                                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Antigravity language server is not currently reachable.");
-                                                drain_mic(&mic.rx, Duration::from_millis(480));
-                                            }
-                                        } else {
-                                            update_status("speaking");
-                                            let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Cancelled. I won't send anything to Antigravity.");
-                                            drain_mic(&mic.rx, Duration::from_millis(480));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if is_no {
-                        update_status("speaking");
-                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Understood. Let me know when you're ready.");
-                        drain_mic(&mic.rx, Duration::from_millis(480));
-                    } else if let Ok(brain_reply) = brain.ask(&user_resp) {
-                        update_status("speaking");
-                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &brain_reply);
-                        drain_mic(&mic.rx, Duration::from_millis(480));
-                    }
-                }
-                last_tts_end = Instant::now();
-                update_status(standby_label());
-            }
 
             if adv_on {
                 pre_buf.clear();
@@ -1472,8 +1335,8 @@ mod tests {
             for s in &speech {
                 sig.push(s * 0.008);
             }
-            // 200ms trailing silence proves partial wake detection triggers without long pauses
-            for idx in 0..3200 {
+            // 300ms trailing silence proves partial wake detection triggers without long pauses
+            for idx in 0..4800 {
                 sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
             }
 

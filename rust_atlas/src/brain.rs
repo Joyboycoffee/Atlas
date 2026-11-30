@@ -628,12 +628,12 @@ impl JarvisBrain {
                     self.pending_antigravity_followup = true;
                     if let Some(task) = get_last_antigravity_task() {
                         if task.is_running {
-                            format!("The current prompt on Antigravity is: '{}'. {}", task.prompt, task.summary)
+                            format!("Antigravity is currently working on: '{}'. Current progress: {}", task.prompt, task.summary)
                         } else {
-                            format!("The last prompt on Antigravity was: '{}'. Antigravity finished with: {}", task.prompt, task.summary)
+                            format!("Antigravity said: {}", task.summary)
                         }
                     } else {
-                        "I couldn't find any recent prompts for Antigravity.".to_string()
+                        "I couldn't find any recent replies from Antigravity in your transcript logs.".to_string()
                     }
                 }
                 AntigravityIntent::ExplainAntigravity => {

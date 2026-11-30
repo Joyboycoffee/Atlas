@@ -176,7 +176,7 @@ impl VoskWakeSpotter {
                     let is_at_start = (j_idx == 0) || (j_idx == 1 && is_hey);
                     if is_at_start {
                         self.partial_streak = self.partial_streak.saturating_add(1);
-                        let required_streak = 3;
+                        let required_streak = if is_hey { 4 } else { 3 };
                         if self.partial_streak >= required_streak {
                             let has_trailing = words.len() > j_idx + 1;
                             self.partial_streak = 0;
