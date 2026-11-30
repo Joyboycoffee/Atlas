@@ -2,13 +2,13 @@
 
 use crate::ha::HaClient;
 use crate::antigravity::{
-    detect_antigravity_intent, get_antigravity_hub, list_conversations, send_antigravity_prompt,
-    AntigravityIntent,
+    detect_antigravity_intent, get_antigravity_hub, get_last_antigravity_task, list_conversations,
+    send_antigravity_prompt, AntigravityIntent,
 };
 use crate::nectar::{
     detect_nectar_intent, handle_nectar_query_local, handle_nectar_tool, scrub_sensitive_for_cloud,
 };
-use crate::pc::execute_pc_action;
+use crate::pc::{detect_pc_intent, execute_pc_action};
 use crate::timer::{parse_timer_intent, TimerIntent, TimerManager};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -327,6 +327,7 @@ pub struct JarvisBrain {
     pub last_reply_sensitive: bool,
     pub last_backend: String,
     pub timer_mgr: Arc<Mutex<TimerManager>>,
+    pub pending_antigravity_followup: bool,
 }
 
 impl JarvisBrain {
@@ -345,6 +346,7 @@ impl JarvisBrain {
             last_reply_sensitive: false,
             last_backend: "none".into(),
             timer_mgr: Arc::new(Mutex::new(TimerManager::new())),
+            pending_antigravity_followup: false,
         }
     }
 
@@ -396,8 +398,8 @@ impl JarvisBrain {
                                 "lock_screen", "screen_off", "shutdown", "restart", "cancel_shutdown", "pc_stats"
                             ]
                         },
-                        "target": {"type": "string", "description": "App/game name, audio device substring (e.g. 'realtek', 'usb'), URL, search query, Wi-Fi SSID, window title/exe or 'foreground'."},
-                        "value": {"type": "string", "description": "Optional value: volume '0'..'100', transparency percent '15'..'100', 'on'/'off', or volume steps."}
+                        "target": {"type": "string", "description": "App/game name (e.g. brave, spotify, discord, valorant, chrome, vlc, steam, vscode, terminal), website or URL (e.g. youtube, https://youtube.com), audio device substring (e.g. 'realtek', 'usb'), search query, Wi-Fi SSID, window title/exe or 'foreground'."},
+                        "value": {"type": "string", "description": "Optional value: 'resume' or 'play' for Spotify, URL to open in browser, volume '0'..'100', transparency percent '15'..'100', 'on'/'off', or volume steps."}
                     },
                     "required": ["action"]
                 }
@@ -619,16 +621,32 @@ impl JarvisBrain {
             return Ok(reply);
         }
 
-        // Fast local path for Antigravity status & prompts
+        // Fast local path for Antigravity status, last prompt & prompts
         if let Some(ag_intent) = detect_antigravity_intent(user_text) {
             let reply = match ag_intent {
+                AntigravityIntent::LastPrompt => {
+                    self.pending_antigravity_followup = true;
+                    if let Some(task) = get_last_antigravity_task() {
+                        if task.is_running {
+                            format!("The current prompt on Antigravity is: '{}'. {}", task.prompt, task.summary)
+                        } else {
+                            format!("The last prompt on Antigravity was: '{}'. Antigravity finished with: {}", task.prompt, task.summary)
+                        }
+                    } else {
+                        "I couldn't find any recent prompts for Antigravity.".to_string()
+                    }
+                }
                 AntigravityIntent::ExplainAntigravity => {
                     "Antigravity is your autonomous coding agent running here on your PC. I monitor its tasks and let you know when it finishes prompts, so you can review what was done or have me send your next prompt directly to it.".to_string()
                 }
                 AntigravityIntent::Status => {
+                    self.pending_antigravity_followup = true;
                     if let Some(hub) = get_antigravity_hub() {
                         if let Ok(convs) = list_conversations(&hub) {
-                            let is_running = convs.iter().any(|c| c["state"]["runState"].as_str() == Some("RUN_STATE_RUNNING"));
+                            let is_running = convs.iter().any(|c| {
+                                c["state"]["runState"].as_str() == Some("RUN_STATE_RUNNING")
+                                    || c["runState"].as_str() == Some("RUN_STATE_RUNNING")
+                            });
                             if is_running {
                                 "Antigravity is actively working on a prompt right now. I will let you know as soon as it is done.".to_string()
                             } else {
@@ -643,6 +661,7 @@ impl JarvisBrain {
                 }
                 AntigravityIntent::SendPrompt(p) => {
                     if p.is_empty() {
+                        self.pending_antigravity_followup = true;
                         "What prompt would you like me to send to Antigravity?".to_string()
                     } else {
                         if let Some(hub) = get_antigravity_hub() {
@@ -659,6 +678,13 @@ impl JarvisBrain {
             self.last_backend = "local-antigravity".into();
             self.last_turn = Instant::now();
             return Ok(reply);
+        }
+
+        // Fast local path for PC apps, Brave browser, YouTube, Spotify resume, media keys & volume
+        if let Some(pc_reply) = detect_pc_intent(user_text) {
+            self.last_backend = "local-pc".into();
+            self.last_turn = Instant::now();
+            return Ok(pc_reply);
         }
 
         // Strict local path BEFORE any cloud LLM: zero Nectar Link data or OTPs ever touch Groq
@@ -705,7 +731,8 @@ impl JarvisBrain {
             Current local date and time (IST) is {}.{}\n\
             STRICT RULES:\n\
             1. Use ha_call_service for Home Assistant devices with exact entity_ids from Controllable devices.\n\
-            2. Use pc_control for Windows PC tasks: launching games/apps (check list_apps if unsure), switching sound devices (check audio_status if unsure), volume/media, Bluetooth/Wi-Fi, HID devices, window or system transparency, screen lock/off, or pc_stats. NEVER attempt to close games.\n\
+            2. Use pc_control for Windows PC tasks: launching games/apps (check list_apps if unsure), switching sound devices (check audio_status if unsure), volume/media, Bluetooth/Wi-Fi, HID devices, window or system transparency, screen lock/off, or pc_stats. \
+            CRITICAL BROWSER & APP RULES: Gourav's default web browser is Brave ('brave', located at C:\\Users\\Gourav\\AppData\\Local\\BraveSoftware\\Brave-Browser\\Application\\brave.exe). When asked to open Brave, open the browser, or open a website (like YouTube or youtube.com), ALWAYS call pc_control(action='open_app', target='brave') or pc_control(action='open_url', target='https://...'). NEVER claim you cannot open Brave or your browser! When asked to open Spotify and resume/play music, call pc_control(action='open_app', target='spotify', value='resume'). NEVER attempt to close games.\n\
             3. CRITICAL: NEVER claim Advanced Mode is on or off in text without calling set_advanced_mode(enabled=true/false) in that turn — text alone does not switch modes.\n\
             4. NEVER invent bills, units, temperatures, weather, or sunrise/sunset times.\n\
             5. Only confirm actions whose tool result returned ok=true; report the real reason cleanly if ok=false.\n\

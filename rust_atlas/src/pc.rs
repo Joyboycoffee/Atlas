@@ -253,8 +253,17 @@ fn collect_curated_apps() -> BTreeMap<String, (String, Option<String>)> {
     let brave = PathBuf::from(&local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
     let brave_exe = if brave.exists() { brave.to_string_lossy().into_owned() } else { "brave.exe".into() };
     insert(&mut map, "brave", brave_exe.clone(), None);
-    insert(&mut map, "browser", brave_exe, None);
+    insert(&mut map, "browser", brave_exe.clone(), None);
+    insert(&mut map, "default browser", brave_exe.clone(), None);
+    insert(&mut map, "my browser", brave_exe.clone(), None);
+    insert(&mut map, "my default browser", brave_exe.clone(), None);
     insert(&mut map, "chrome", "chrome.exe".into(), None);
+    insert(&mut map, "youtube", brave_exe.clone(), Some("https://www.youtube.com".into()));
+    insert(&mut map, "youtube.com", brave_exe.clone(), Some("https://www.youtube.com".into()));
+    insert(&mut map, "google", brave_exe.clone(), Some("https://www.google.com".into()));
+    insert(&mut map, "github", brave_exe.clone(), Some("https://github.com".into()));
+    insert(&mut map, "reddit", brave_exe.clone(), Some("https://reddit.com".into()));
+    insert(&mut map, "twitch", brave_exe, Some("https://twitch.tv".into()));
 
     let disc = PathBuf::from(&local_app).join(r"Discord\Update.exe");
     if disc.exists() {
@@ -907,14 +916,31 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             }
             let norm = tgt.to_ascii_lowercase();
             let curated = collect_curated_apps();
-            if let Some((exe, args)) = curated.get(&norm) {
-                return match shell_open(exe, args.as_deref()) {
+
+            let is_resume = val == "resume" || val == "play";
+            if norm == "spotify" && is_resume {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1800));
+                    tap_vk(VK_MEDIA_PLAY_PAUSE, 1);
+                });
+            }
+
+            let app_arg = if !val.is_empty() && (val.starts_with("http") || val.contains('.')) && !is_resume {
+                Some(val)
+            } else {
+                None
+            };
+
+            if let Some((exe, default_args)) = curated.get(&norm) {
+                let args_to_pass = app_arg.or(default_args.as_deref());
+                return match shell_open(exe, args_to_pass) {
                     Ok(()) => json!({"ok": true, "action": "open_app", "launched": tgt}),
                     Err(e) => json!({"ok": false, "error": e}),
                 };
             }
-            if let Some((name, (exe, args))) = curated.iter().find(|(k, _)| k.contains(&norm)) {
-                return match shell_open(exe, args.as_deref()) {
+            if let Some((name, (exe, default_args))) = curated.iter().find(|(k, _)| k.contains(&norm)) {
+                let args_to_pass = app_arg.or(default_args.as_deref());
+                return match shell_open(exe, args_to_pass) {
                     Ok(()) => json!({"ok": true, "action": "open_app", "launched": name}),
                     Err(e) => json!({"ok": false, "error": e}),
                 };
@@ -922,6 +948,23 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             if let Some((name, appid)) = find_start_app(tgt) {
                 return match launch_start_appid(&appid) {
                     Ok(()) => json!({"ok": true, "action": "open_app", "launched": name}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                };
+            }
+            if tgt.contains('.') || tgt.starts_with("http") {
+                let mut url = tgt.to_string();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    url = format!("https://{}", url);
+                }
+                let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+                let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
+                let res = if brave.exists() {
+                    shell_open(&brave.to_string_lossy(), Some(&url))
+                } else {
+                    shell_open(&url, None)
+                };
+                return match res {
+                    Ok(()) => json!({"ok": true, "action": "open_url", "url": url}),
                     Err(e) => json!({"ok": false, "error": e}),
                 };
             }
@@ -958,11 +1001,19 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             }
         }
         "open_url" => {
-            if !(tgt.starts_with("https://") || tgt.starts_with("http://")) {
-                return json!({"ok": false, "error": "Only http:// or https:// URLs are allowed."});
+            let mut url = tgt.to_string();
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                url = format!("https://{}", url);
             }
-            match shell_open(tgt, None) {
-                Ok(()) => json!({"ok": true, "action": "open_url", "url": tgt}),
+            let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
+            let res = if brave.exists() {
+                shell_open(&brave.to_string_lossy(), Some(&url))
+            } else {
+                shell_open(&url, None)
+            };
+            match res {
+                Ok(()) => json!({"ok": true, "action": "open_url", "url": url}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
@@ -1166,5 +1217,211 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             base
         }
         _ => json!({"ok": false, "error": format!("Unsupported pc_control action '{}'", action)}),
+    }
+}
+
+pub fn detect_pc_intent(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let spaced: String = lower
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c.is_whitespace() || c == '.' || c == '/' || c == ':' || c == '%' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let words: Vec<String> = spaced
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(['.', '/', ':']).to_string()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let norm = words.join(" ");
+    if norm.is_empty() {
+        return None;
+    }
+
+    let padded = format!(" {} ", norm);
+
+    // 1. Compound: Open Spotify & Resume / Play
+    // e.g. "can you open spotify and resume playing", "open spotify and play", "launch spotify and play music"
+    if padded.contains(" spotify ") && (padded.contains(" resume ") || padded.contains(" play ") || padded.contains(" playing ")) {
+        let _ = execute_pc_action("open_app", Some("spotify"), Some("resume"));
+        return Some("Spotify is launching now and resuming playback.".to_string());
+    }
+
+    // 2. Open Brave / Default Browser / YouTube / Apps / Sites
+    // e.g. "open brave", "you can open my default browser and open youtube.com there", "open youtube"
+    if padded.contains(" open ") || padded.contains(" launch ") || padded.contains(" start ") {
+        if padded.contains(" youtube ") || padded.contains(" youtube.com ") {
+            let _ = execute_pc_action("open_app", Some("brave"), Some("https://www.youtube.com"));
+            return Some("Opening YouTube in your default browser now.".to_string());
+        }
+        if padded.contains(" brave ") {
+            let _ = execute_pc_action("open_app", Some("brave"), None);
+            return Some("Opening Brave on your PC.".to_string());
+        }
+        if padded.contains(" default browser ") || padded.contains(" my browser ") || padded.contains(" the browser ") || padded.contains(" browser ") {
+            let _ = execute_pc_action("open_app", Some("brave"), None);
+            return Some("Opening your default browser now.".to_string());
+        }
+        if padded.contains(" spotify ") {
+            let _ = execute_pc_action("open_app", Some("spotify"), None);
+            return Some("Opening Spotify on your PC.".to_string());
+        }
+        if padded.contains(" discord ") {
+            let _ = execute_pc_action("open_app", Some("discord"), None);
+            return Some("Opening Discord on your PC.".to_string());
+        }
+        if padded.contains(" valorant ") {
+            let _ = execute_pc_action("open_app", Some("valorant"), None);
+            return Some("Launching Valorant on your PC.".to_string());
+        }
+        if padded.contains(" steam ") {
+            let _ = execute_pc_action("open_app", Some("steam"), None);
+            return Some("Opening Steam on your PC.".to_string());
+        }
+        if padded.contains(" chrome ") {
+            let _ = execute_pc_action("open_app", Some("chrome"), None);
+            return Some("Opening Chrome on your PC.".to_string());
+        }
+        if padded.contains(" code ") || padded.contains(" vscode ") || padded.contains(" vs code ") {
+            let _ = execute_pc_action("open_app", Some("vscode"), None);
+            return Some("Opening VS Code on your PC.".to_string());
+        }
+        if padded.contains(" terminal ") {
+            let _ = execute_pc_action("open_app", Some("terminal"), None);
+            return Some("Opening Terminal on your PC.".to_string());
+        }
+        if padded.contains(" calculator ") || padded.contains(" calc ") {
+            let _ = execute_pc_action("open_app", Some("calculator"), None);
+            return Some("Opening Calculator on your PC.".to_string());
+        }
+        if padded.contains(" notepad ") {
+            let _ = execute_pc_action("open_app", Some("notepad"), None);
+            return Some("Opening Notepad on your PC.".to_string());
+        }
+        if padded.contains(" vlc ") {
+            let _ = execute_pc_action("open_app", Some("vlc"), None);
+            return Some("Opening VLC on your PC.".to_string());
+        }
+        if padded.contains(" settings ") {
+            let _ = execute_pc_action("open_app", Some("settings"), None);
+            return Some("Opening Settings on your PC.".to_string());
+        }
+        for word in norm.split_whitespace() {
+            if word.ends_with(".com") || word.ends_with(".org") || word.ends_with(".net") || word.ends_with(".io") {
+                let _ = execute_pc_action("open_url", Some(word), None);
+                return Some(format!("Opening {} in your browser now.", word));
+            }
+        }
+    }
+
+    // 3. Media Controls
+    // "resume playing", "resume music", "resume playback", "play music", "play song", "unpause"
+    if padded.contains(" resume playing ")
+        || padded.contains(" resume music ")
+        || padded.contains(" resume playback ")
+        || padded.contains(" unpause ")
+        || padded.contains(" play music ")
+        || padded.contains(" play song ")
+        || (padded.contains(" resume ") && !padded.contains(" antigravity "))
+    {
+        let _ = execute_pc_action("media_play_pause", None, None);
+        return Some("Resuming playback.".to_string());
+    }
+
+    // "pause", "pause music", "stop music", "pause playback"
+    if padded.contains(" pause ")
+        || padded.contains(" pause music ")
+        || padded.contains(" pause song ")
+        || padded.contains(" stop music ")
+        || padded.contains(" pause playback ")
+    {
+        let _ = execute_pc_action("media_play_pause", None, None);
+        return Some("Pausing playback.".to_string());
+    }
+
+    // "next track", "next song", "skip song"
+    if padded.contains(" next song ") || padded.contains(" next track ") || padded.contains(" skip song ") || padded.contains(" skip track ") {
+        let _ = execute_pc_action("media_next", None, None);
+        return Some("Skipping to the next track.".to_string());
+    }
+
+    // "previous track", "previous song"
+    if padded.contains(" previous song ") || padded.contains(" previous track ") || padded.contains(" prev song ") {
+        let _ = execute_pc_action("media_prev", None, None);
+        return Some("Playing previous track.".to_string());
+    }
+
+    // 4. Volume Controls
+    if padded.contains(" mute ") && !padded.contains(" unmute ") {
+        let _ = execute_pc_action("volume_mute", None, None);
+        return Some("Toggled mute on your PC.".to_string());
+    }
+    if padded.contains(" unmute ") {
+        let _ = execute_pc_action("volume_mute", None, None);
+        return Some("Unmuted your PC.".to_string());
+    }
+    if padded.contains(" volume up ") || padded.contains(" louder ") || padded.contains(" increase volume ") {
+        let v = execute_pc_action("volume_up", None, Some("10"));
+        let pct = v["volume_pct"].as_i64().unwrap_or(50);
+        return Some(format!("Volume increased to {} percent.", pct));
+    }
+    if padded.contains(" volume down ") || padded.contains(" quieter ") || padded.contains(" decrease volume ") || padded.contains(" lower volume ") {
+        let v = execute_pc_action("volume_down", None, Some("10"));
+        let pct = v["volume_pct"].as_i64().unwrap_or(40);
+        return Some(format!("Volume decreased to {} percent.", pct));
+    }
+    if padded.contains(" volume ") {
+        for word in norm.split_whitespace() {
+            let clean_num = word.trim_end_matches('%');
+            if let Ok(pct) = clean_num.parse::<i32>() {
+                if (0..=100).contains(&pct) {
+                    let _ = execute_pc_action("set_volume", Some(&pct.to_string()), None);
+                    return Some(format!("Volume set to {} percent.", pct));
+                }
+            }
+        }
+    }
+
+    // 5. Lock screen
+    if padded.contains(" lock screen ") || padded.contains(" lock my pc ") || padded.contains(" lock the pc ") {
+        let _ = execute_pc_action("lock_screen", None, None);
+        return Some("Locking your PC screen now.".to_string());
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod pc_tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_pc_intent() {
+        assert_eq!(
+            detect_pc_intent("Open brave."),
+            Some("Opening Brave on your PC.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("You can open my default browser and open youtube.com there."),
+            Some("Opening YouTube in your default browser now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("Can you open Spotify and resume playing? What do you know?"),
+            Some("Spotify is launching now and resuming playback.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("Can you increase the volume to 25%?"),
+            Some("Volume set to 25 percent.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("resume playing"),
+            Some("Resuming playback.".to_string())
+        );
     }
 }

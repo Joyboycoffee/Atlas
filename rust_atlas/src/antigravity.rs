@@ -220,6 +220,140 @@ pub fn clean_summary_for_speech(raw: &str) -> String {
     }
 }
 
+pub fn find_newest_transcript(brain_root: &std::path::Path) -> Option<PathBuf> {
+    if !brain_root.exists() {
+        return None;
+    }
+    let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
+    if let Ok(entries) = std::fs::read_dir(brain_root) {
+        for entry in entries.flatten() {
+            let t_path = entry.path().join(r".system_generated\logs\transcript.jsonl");
+            if t_path.exists() {
+                if let Ok(meta) = t_path.metadata() {
+                    if let Ok(mod_time) = meta.modified() {
+                        if newest.as_ref().map_or(true, |(_, m)| mod_time > *m) {
+                            newest = Some((t_path, mod_time));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    newest.map(|(p, _)| p)
+}
+
+#[derive(Debug, Clone)]
+pub struct AntigravityTaskSummary {
+    pub prompt: String,
+    pub summary: String,
+    pub is_running: bool,
+}
+
+pub fn get_last_antigravity_task() -> Option<AntigravityTaskSummary> {
+    let brain_root = PathBuf::from(r"C:\Users\Gourav\.gemini\antigravity\brain");
+    let t_path = find_newest_transcript(&brain_root)?;
+    let content = std::fs::read_to_string(&t_path).ok()?;
+
+    let mut user_prompts: Vec<(usize, u64, String)> = Vec::new();
+    let mut lines_data: Vec<Value> = Vec::new();
+
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            let src = v.get("source").and_then(|s| s.as_str()).unwrap_or("");
+            let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if src == "USER_EXPLICIT" || typ == "USER_INPUT" {
+                let mut raw_content = v.get("content").and_then(|c| c.as_str()).unwrap_or("").to_string();
+                if let Some(start) = raw_content.find("<USER_REQUEST>") {
+                    let after = &raw_content[start + "<USER_REQUEST>".len()..];
+                    if let Some(end) = after.find("</USER_REQUEST>") {
+                        raw_content = after[..end].trim().to_string();
+                    } else {
+                        raw_content = after.trim().to_string();
+                    }
+                }
+                let step = v.get("step_index").and_then(|s| s.as_u64()).unwrap_or(0);
+                if !raw_content.is_empty() {
+                    user_prompts.push((lines_data.len(), step, raw_content));
+                }
+            }
+            lines_data.push(v);
+        }
+    }
+
+    if user_prompts.is_empty() {
+        return None;
+    }
+
+    let is_hub_running = get_antigravity_hub().and_then(|hub| {
+        list_conversations(&hub).ok().map(|convs| {
+            convs.iter().any(|c| {
+                c["state"]["runState"].as_str() == Some("RUN_STATE_RUNNING")
+                    || c["runState"].as_str() == Some("RUN_STATE_RUNNING")
+            })
+        })
+    }).unwrap_or(false);
+
+    let (last_idx, _, last_prompt) = user_prompts.last().unwrap().clone();
+
+    // Collect human model turns following the latest user prompt
+    let mut model_turns: Vec<String> = Vec::new();
+    for v in &lines_data[last_idx..] {
+        let src = v.get("source").and_then(|s| s.as_str()).unwrap_or("");
+        let has_tools = v.get("tool_calls").and_then(|tc| tc.as_array()).map_or(false, |a| !a.is_empty());
+        if src == "MODEL" && !has_tools {
+            let c = v.get("content").and_then(|s| s.as_str()).unwrap_or("").trim();
+            if is_human_assistant_reply(c) {
+                let cleaned = clean_summary_for_speech(c);
+                if !cleaned.is_empty() {
+                    model_turns.push(cleaned);
+                }
+            }
+        }
+    }
+
+    if !model_turns.is_empty() && !is_hub_running {
+        // Last prompt has concluded!
+        Some(AntigravityTaskSummary {
+            prompt: last_prompt,
+            summary: model_turns.last().unwrap().clone(),
+            is_running: false,
+        })
+    } else if user_prompts.len() >= 2 {
+        // Active prompt is still executing; look up previous completed prompt
+        let (prev_idx, _, prev_prompt) = user_prompts[user_prompts.len() - 2].clone();
+        let mut prev_model_turns: Vec<String> = Vec::new();
+        for v in &lines_data[prev_idx..last_idx] {
+            let src = v.get("source").and_then(|s| s.as_str()).unwrap_or("");
+            let has_tools = v.get("tool_calls").and_then(|tc| tc.as_array()).map_or(false, |a| !a.is_empty());
+            if src == "MODEL" && !has_tools {
+                let c = v.get("content").and_then(|s| s.as_str()).unwrap_or("").trim();
+                if is_human_assistant_reply(c) {
+                    let cleaned = clean_summary_for_speech(c);
+                    if !cleaned.is_empty() {
+                        prev_model_turns.push(cleaned);
+                    }
+                }
+            }
+        }
+        let prev_summary = prev_model_turns.last().cloned().unwrap_or_else(|| "Completed earlier tasks.".to_string());
+        Some(AntigravityTaskSummary {
+            prompt: last_prompt,
+            summary: format!("Antigravity is currently working on this prompt. The previous completed prompt was: '{}', where it reported: {}", prev_prompt, prev_summary),
+            is_running: true,
+        })
+    } else {
+        Some(AntigravityTaskSummary {
+            prompt: last_prompt,
+            summary: "Antigravity is currently working on this prompt.".to_string(),
+            is_running: true,
+        })
+    }
+}
+
 pub fn extract_last_assistant_text(conv_id: &str) -> Option<String> {
     let transcript_path = PathBuf::from(format!(
         r"C:\Users\Gourav\.gemini\antigravity\brain\{}\.system_generated\logs\transcript.jsonl",
@@ -255,6 +389,7 @@ pub fn extract_last_assistant_text(conv_id: &str) -> Option<String> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AntigravityIntent {
     Status,
+    LastPrompt,
     SendPrompt(String),
     ExplainAntigravity,
 }
@@ -270,14 +405,42 @@ pub fn detect_antigravity_intent(text: &str) -> Option<AntigravityIntent> {
         return None;
     }
 
-    let is_ag = norm.contains("antigravity") || norm.contains("anti gravity");
-    if !is_ag {
+    let is_ag = norm.contains("antigravity") || norm.contains("anti gravity") || norm.contains("antigality");
+    let is_prompt_query = norm.contains("last prompt")
+        || norm.contains("last result")
+        || norm.contains("last task")
+        || norm.contains("last output")
+        || norm.contains("what was the last prompt")
+        || norm.contains("whats the last prompt")
+        || norm.contains("antigality wizard")
+        || norm.contains("antigravity wizard");
+
+    if !is_ag && !is_prompt_query {
         return None;
     }
 
     let padded = format!(" {} ", norm);
 
-    // Check for status first so questions like "what is antigravity doing" match status
+    // 1. Check for last prompt / last result first
+    if padded.contains(" last prompt ")
+        || padded.contains(" last result ")
+        || padded.contains(" last task ")
+        || padded.contains(" last output ")
+        || padded.contains(" last turn ")
+        || padded.contains(" last work ")
+        || padded.contains(" what did antigravity do ")
+        || padded.contains(" what did it do ")
+        || padded.contains(" what did antigravity say ")
+        || padded.contains(" what did it say ")
+        || padded.contains(" antigality wizard ")
+        || padded.contains(" antigravity wizard ")
+        || (padded.contains(" last ") && (padded.contains(" antigravity ") || padded.contains(" anti gravity ")))
+        || ((padded.contains(" what was ") || padded.contains(" whats ") || padded.contains(" what is ")) && padded.contains(" prompt "))
+    {
+        return Some(AntigravityIntent::LastPrompt);
+    }
+
+    // 2. Check for status ("what is antigravity doing", "is it finished", etc.)
     if padded.contains(" status ")
         || padded.contains(" doing ")
         || padded.contains(" working ")
@@ -289,6 +452,7 @@ pub fn detect_antigravity_intent(text: &str) -> Option<AntigravityIntent> {
         return Some(AntigravityIntent::Status);
     }
 
+    // 3. Explain Antigravity
     if padded.contains(" what is ")
         || padded.contains(" fix ")
         || padded.contains(" who is ")
@@ -298,6 +462,7 @@ pub fn detect_antigravity_intent(text: &str) -> Option<AntigravityIntent> {
         return Some(AntigravityIntent::ExplainAntigravity);
     }
 
+    // 4. Send prompt to Antigravity
     if padded.contains(" prompt ") || padded.contains(" tell antigravity ") || padded.contains(" ask antigravity ") || padded.contains(" give ") || padded.contains(" send ") {
         // Extract prompt part after keywords
         let keywords = [
@@ -331,6 +496,18 @@ mod tests {
 
     #[test]
     fn test_detect_antigravity_intent() {
+        assert_eq!(
+            detect_antigravity_intent("What was the last prompt on antigravity?"),
+            Some(AntigravityIntent::LastPrompt)
+        );
+        assert_eq!(
+            detect_antigravity_intent("What's the last Antigality Wizard?"),
+            Some(AntigravityIntent::LastPrompt)
+        );
+        assert_eq!(
+            detect_antigravity_intent("What was the last prompt?"),
+            Some(AntigravityIntent::LastPrompt)
+        );
         assert_eq!(
             detect_antigravity_intent("fix this anti-gravity completion"),
             Some(AntigravityIntent::ExplainAntigravity)
