@@ -1,7 +1,9 @@
 Stop-Process -Name mimir -Force -ErrorAction SilentlyContinue
 Stop-Process -Name jarvis -Force -ErrorAction SilentlyContinue
-try { Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:9878/shutdown' -TimeoutSec 1 -ErrorAction SilentlyContinue | Out-Null } catch {}
-Start-Sleep -Milliseconds 600
+try { Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:9878/shutdown' -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null } catch {}
+Start-Sleep -Milliseconds 800
+Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -like '*mimir_tts_server.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Milliseconds 400
 
 Copy-Item 'C:\Users\Gourav\Documents\GitHub\Mimir\rust_mimir\target\release\mimir.exe' -Destination 'C:\Users\Gourav\Documents\GitHub\Mimir\mimir.exe' -Force
 

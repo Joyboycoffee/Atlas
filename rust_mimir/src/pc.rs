@@ -821,10 +821,10 @@ pub fn get_telemetry_snapshot(mimir_running: bool, mic_name: &str, last_backend:
         cache.prev_user = user;
     }
 
-    // Refresh GPU stats asynchronously every 8 seconds so HTTP /status never stalls
+    // Refresh GPU stats asynchronously every 30 seconds so HTTP /status stays cool and never stalls
     let need_gpu = cache
         .last_gpu_fetch
-        .map_or(true, |t| t.elapsed() >= Duration::from_secs(8));
+        .map_or(true, |t| t.elapsed() >= Duration::from_secs(30));
     if need_gpu {
         cache.last_gpu_fetch = Some(Instant::now());
         std::thread::spawn(|| {

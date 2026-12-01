@@ -318,63 +318,6 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
 
 pub use antigravity::{clean_summary_for_speech, is_human_assistant_reply};
 
-fn start_antigravity_watcher(shared: Arc<SharedState>, base: &Path) {
-    let base_clone = base.to_path_buf();
-    std::thread::spawn(move || {
-        let mut known_states: HashMap<String, String> = HashMap::new();
-        let mut initialized = false;
-
-        loop {
-            std::thread::sleep(Duration::from_millis(2000));
-            if shared.stop.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let hub = match antigravity::get_antigravity_hub() {
-                Some(h) => h,
-                None => continue,
-            };
-
-            let convs = match antigravity::list_conversations(&hub) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-
-            for conv in convs {
-                let id = match conv["id"].as_str() {
-                    Some(s) => s.to_string(),
-                    None => continue,
-                };
-                let run_state = conv["state"]["runState"]
-                    .as_str()
-                    .or_else(|| conv["runState"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                if !initialized {
-                    known_states.insert(id, run_state);
-                    continue;
-                }
-
-                let prev_state = known_states.get(&id).cloned().unwrap_or_default();
-                if prev_state == "RUN_STATE_RUNNING" && run_state == "RUN_STATE_IDLE" {
-                    log_line(&base_clone, &format!("Antigravity prompt completed for conversation {}", id));
-                    // Allow 500ms for transcript to flush to disk
-                    std::thread::sleep(Duration::from_millis(500));
-                    let summary = antigravity::extract_last_assistant_text(&id)
-                        .unwrap_or_else(|| "Antigravity has finished your prompt.".to_string());
-
-                    log_line(&base_clone, &format!("Antigravity prompt completion recorded quietly: {}", summary));
-                }
-
-                known_states.insert(id, run_state);
-            }
-
-            initialized = true;
-        }
-    });
-}
-
 fn normalize_peak(samples: &[f32]) -> Vec<f32> {
     let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
     let gain = if peak > 1e-6 {
@@ -1232,7 +1175,6 @@ fn main() {
 
     let _ = GLOBAL_STATE.set(shared.clone());
     start_health_http(http_port, shared.clone());
-    start_antigravity_watcher(shared.clone(), &base_dir);
 
     let shared_worker = shared.clone();
     std::thread::spawn(move || voice_worker(shared_worker, env));

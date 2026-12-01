@@ -3,6 +3,9 @@ Mimir Local Neural Voice Server (Kokoro-82M British Base + MimirV3 RVC v2 + RMVP
 100% local on 127.0.0.1:9878 — zero cloud calls.
 """
 
+import ctypes
+import ctypes.wintypes
+import gc
 import json
 import os
 import sys
@@ -10,11 +13,16 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+
 import faiss
 import librosa
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+torch.set_num_threads(2)
 from huggingface_hub import hf_hub_download
 from kokoro import KPipeline
 from safetensors.torch import load_file
@@ -28,6 +36,21 @@ sys.path.insert(0, SERVER_DIR)
 
 from rvc_lib.models import SynthesizerTrnMs768NSFsid
 from rvc_lib.rmvpe import E2E, MelSpectrogram
+
+
+def _trim_working_set() -> None:
+    """Release cold init/model pages from Windows physical working set without hurting latency."""
+    if os.name != "nt":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        k32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+        psapi.EmptyWorkingSet.argtypes = [ctypes.wintypes.HANDLE]
+        psapi.EmptyWorkingSet.restype = ctypes.wintypes.BOOL
+        psapi.EmptyWorkingSet(k32.GetCurrentProcess())
+    except Exception:
+        pass
 
 
 def change_rms(data1: np.ndarray, sr1: int, data2: np.ndarray, sr2: int, rate: float = 0.25) -> np.ndarray:
@@ -72,16 +95,21 @@ class MimirVoiceEngine:
         self.net_g = SynthesizerTrnMs768NSFsid(*cpt["config"], is_half=self.is_half)
         del self.net_g.enc_q
         self.net_g.load_state_dict(cpt["weight"], strict=False)
+        del cpt
         self.net_g = self.net_g.to(self.device).eval()
         if self.is_half:
             self.net_g = self.net_g.half()
 
         self.index = faiss.read_index(index_path)
-        self.big_npy = self.index.reconstruct_n(0, self.index.ntotal)
+        self.index.make_direct_map()
         self.bh, self.ah = signal.butter(N=5, Wn=48, btype="high", fs=16000)
 
-        # Warmup CUDA kernels
+        # Warmup CUDA kernels and release temporary CPU buffers
         _ = self.synthesize("Ready.")
+        gc.collect()
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
+        _trim_working_set()
         print(f"[MimirTTS] Ready in {time.time() - t0:.2f}s (sr={self.tgt_sr})", flush=True)
 
     def _rmvpe_f0(self, audio_16k: np.ndarray, thred: float = 0.03) -> np.ndarray:
@@ -148,9 +176,15 @@ class MimirVoiceEngine:
 
             npy = feats[0].float().cpu().numpy()
             score, ix = self.index.search(npy, k=8)
-            weight = np.square(1 / np.maximum(score, 1e-6))
-            weight /= weight.sum(axis=1, keepdims=True)
-            npy = np.sum(self.big_npy[ix] * np.expand_dims(weight, axis=2), axis=1)
+            valid = ix >= 0
+            safe_ix = np.where(valid.ravel(), ix.ravel(), 0)
+            vecs = self.index.reconstruct_batch(safe_ix).reshape(ix.shape[0], ix.shape[1], npy.shape[1])
+            weight = np.where(valid, np.square(1 / np.maximum(score, 1e-6)), 0.0)
+            w_sum = weight.sum(axis=1, keepdims=True)
+            has_match = w_sum > 0
+            weight = np.where(has_match, weight / np.maximum(w_sum, 1e-12), 0.0)
+            blended = np.sum(vecs * np.expand_dims(weight, axis=2), axis=1)
+            npy = np.where(has_match, blended, npy)
             if self.is_half:
                 npy = npy.astype("float16")
             feats = torch.from_numpy(npy).unsqueeze(0).to(self.device) * index_rate + (1 - index_rate) * feats
@@ -185,7 +219,7 @@ class MimirVoiceEngine:
 
 
 ENGINE: MimirVoiceEngine | None = None
-SHUTDOWN_EVENT = threading.Event()
+SERVER_REF: ThreadingHTTPServer | None = None
 
 
 class TtsHandler(BaseHTTPRequestHandler):
@@ -219,7 +253,8 @@ class TtsHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-            SHUTDOWN_EVENT.set()
+            if SERVER_REF is not None:
+                threading.Thread(target=SERVER_REF.shutdown, daemon=True).start()
             return
 
         if self.path == "/tts":
@@ -233,6 +268,7 @@ class TtsHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(pcm)))
                 self.end_headers()
                 self.wfile.write(pcm)
+                _trim_working_set()
             except Exception as e:
                 err = json.dumps({"ok": False, "error": str(e)}).encode()
                 self.send_response(500)
@@ -247,15 +283,15 @@ class TtsHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ENGINE
+    global ENGINE, SERVER_REF
     port = int(os.environ.get("MIMIR_VOICE_PORT", "9878"))
     ENGINE = MimirVoiceEngine()
-    server = ThreadingHTTPServer(("127.0.0.1", port), TtsHandler)
-    server.timeout = 0.5
+    SERVER_REF = ThreadingHTTPServer(("127.0.0.1", port), TtsHandler)
     print(f"[MimirTTS] Listening on http://127.0.0.1:{port}", flush=True)
-    while not SHUTDOWN_EVENT.is_set():
-        server.handle_request()
-    server.server_close()
+    try:
+        SERVER_REF.serve_forever(poll_interval=2.0)
+    finally:
+        SERVER_REF.server_close()
 
 
 if __name__ == "__main__":

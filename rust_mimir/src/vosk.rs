@@ -151,7 +151,7 @@ impl VoskWakeSpotter {
                         let w2 = arr[2]["word"].as_str().unwrap_or("");
                         let c1 = arr[1]["conf"].as_f64().unwrap_or(0.0);
                         let c2 = arr[2]["conf"].as_f64().unwrap_or(0.0);
-                        if w0 == "hey" && w1 == "me" && (w2 == "mere" || w2 == "mirror") && c1 >= 0.55 && c2 >= 0.65 {
+                        if w0 == "hey" && w1 == "me" && (w2 == "mere" || w2 == "mirror") && c1 >= 0.40 && c2 >= 0.55 {
                             let has_trailing = arr.len() > 3;
                             (self.fn_reset)(self.rec);
                             return Some(WakeHit {
@@ -169,7 +169,7 @@ impl VoskWakeSpotter {
                     && (words[2] == "mere" || words[2] == "mirror")
                 {
                     self.partial_streak = self.partial_streak.saturating_add(1);
-                    if self.partial_streak >= 3 {
+                    if self.partial_streak >= 2 {
                         let has_trailing = words.len() > 3;
                         self.partial_streak = 0;
                         (self.fn_reset)(self.rec);

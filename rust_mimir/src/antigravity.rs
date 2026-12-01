@@ -354,6 +354,7 @@ pub fn get_last_antigravity_task() -> Option<AntigravityTaskSummary> {
     }
 }
 
+#[allow(dead_code)]
 pub fn extract_last_assistant_text(conv_id: &str) -> Option<String> {
     let transcript_path = PathBuf::from(format!(
         r"C:\Users\Gourav\.gemini\antigravity\brain\{}\.system_generated\logs\transcript.jsonl",
