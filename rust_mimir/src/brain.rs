@@ -1,4 +1,4 @@
-//! Pure Groq ultra-fast STT + smart conversational brain for Jarvis with HA and PC control.
+//! Pure Groq ultra-fast STT + smart conversational brain for Mimir with HA and PC control.
 
 use crate::ha::HaClient;
 use crate::antigravity::{
@@ -18,7 +18,7 @@ pub fn groq_stt(groq_key: &str, wav_bytes: &[u8]) -> Result<String, String> {
     if groq_key.is_empty() {
         return Err("Missing GROQ_API_KEY".into());
     }
-    let boundary = "----JarvisWavBoundary987654";
+    let boundary = "----MimirWavBoundary987654";
     let mut body = Vec::with_capacity(wav_bytes.len() + 512);
     let append_field = |buf: &mut Vec<u8>, name: &str, val: &str| {
         buf.extend_from_slice(
@@ -159,7 +159,7 @@ pub fn detect_advanced_mode_intent(text: &str) -> Option<(bool, bool)> {
         || padded.contains(" also ")
         || padded.contains(" plus ");
     let noise_words = [
-        "hey", "hi", "jarvis", "please", "can", "could", "would", "will", "you", "the", "to",
+        "hey", "hi", "mimir", "please", "can", "could", "would", "will", "you", "the", "to",
         "for", "me", "now", "right", "just", "okay", "ok", "alright", "actually",
     ];
     let core_count = norm
@@ -213,7 +213,7 @@ pub fn detect_private_mode_intent(text: &str) -> Option<(bool, bool)> {
     };
 
     let has_compound = padded.contains(" and ") || padded.contains(" then ") || padded.contains(" also ");
-    let noise = ["hey", "hi", "jarvis", "please", "can", "could", "would", "you", "the", "to", "now", "okay", "ok"];
+    let noise = ["hey", "hi", "mimir", "please", "can", "could", "would", "you", "the", "to", "now", "okay", "ok"];
     let core_count = norm.split_whitespace().filter(|w| !noise.contains(w)).count();
     Some((enabled, !has_compound && core_count <= 5))
 }
@@ -286,21 +286,28 @@ fn handle_offline_fallback_intent(text: &str) -> (String, bool) {
 pub fn strip_wake_prefix(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let prefixes = [
-        "hey, jarvis,",
-        "hey, jarvis.",
-        "hey, jarvis ",
-        "hey jarvis,",
-        "hey jarvis.",
-        "hey jarvis:",
-        "hey jarvis!",
-        "hey jarvis ",
-        "hi jarvis,",
-        "hi jarvis ",
-        "jarvis,",
-        "jarvis.",
-        "jarvis:",
-        "jarvis!",
-        "jarvis ",
+        "hey, mimir,",
+        "hey, mimir.",
+        "hey, mimir ",
+        "hey mimir,",
+        "hey mimir.",
+        "hey mimir:",
+        "hey mimir!",
+        "hey mimir ",
+        "hey, mee-meer,",
+        "hey mee-meer,",
+        "hey mee-meer.",
+        "hey mee-meer ",
+        "hey me mere,",
+        "hey me mere.",
+        "hey me mere ",
+        "hi mimir,",
+        "hi mimir ",
+        "mimir,",
+        "mimir.",
+        "mimir:",
+        "mimir!",
+        "mimir ",
     ];
     for p in prefixes {
         if lower.starts_with(p) {
@@ -313,7 +320,7 @@ pub fn strip_wake_prefix(text: &str) -> String {
     text.to_string()
 }
 
-pub struct JarvisBrain {
+pub struct MimirBrain {
     pub groq_key: String,
     pub ha: HaClient,
     history: Vec<Value>,
@@ -330,7 +337,7 @@ pub struct JarvisBrain {
     pub pending_antigravity_followup: bool,
 }
 
-impl JarvisBrain {
+impl MimirBrain {
     pub fn new(groq_key: String, ha: HaClient) -> Self {
         Self {
             groq_key,
@@ -409,7 +416,7 @@ impl JarvisBrain {
             "type": "function",
             "function": {
                 "name": "set_advanced_mode",
-                "description": "Enable or disable continuous live conversation mode (Advanced Mode) so Gourav can talk freely without repeating the Jarvis wake word. Call enabled=true when he asks to turn on/start advanced or live conversation mode, and enabled=false when he asks to turn off/exit/stop advanced mode.",
+                "description": "Enable or disable continuous live conversation mode (Advanced Mode) so Gourav can talk freely without repeating the Hey Mimir wake word. Call enabled=true when he asks to turn on/start advanced or live conversation mode, and enabled=false when he asks to turn off/exit/stop advanced mode.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -589,7 +596,7 @@ impl JarvisBrain {
                 let reply = if enabled {
                     "Advanced mode is on. Talk freely without the wake word.".to_string()
                 } else {
-                    "Advanced mode is off. Say Jarvis or Hey Jarvis whenever you need me.".to_string()
+                    "Advanced mode is off. Say Hey Mimir whenever you need me.".to_string()
                 };
                 self.last_backend = "local-intent".into();
                 if !self.private_mode {
@@ -719,14 +726,15 @@ impl JarvisBrain {
             Some((false, _)) => "STATE UPDATE: Advanced Mode has JUST been turned OFF per Gourav's command; confirm briefly and handle the rest of his request.",
             Some((true, _)) => "STATE UPDATE: Advanced Mode has JUST been turned ON per Gourav's command; confirm briefly and handle the rest of his request.",
             None if self.advanced_mode_active => "LIVE CONVERSATION (ADVANCED MODE) IS ACTIVE: Gourav does not need the wake word right now and is talking continuously; respond naturally like a live partner and handle commands immediately.",
-            None => "Standby wake mode is active (Gourav can say 'Hey Jarvis, turn on advanced mode' anytime for hands-free live conversation).",
+            None => "Standby wake mode is active (Gourav can say 'Hey Mimir, turn on advanced mode' anytime for hands-free live conversation).",
         };
 
         let sys_prompt = format!(
-            "You are Jarvis, Gourav's sharp, witty, ultra-fast male AI assistant. \
-            HARDWARE & RUNTIME IDENTITY (CRITICAL FACTS): You run natively on Gourav's Windows Desktop PC ('Gourav-PC', Ryzen 5 7600X, RTX 3070, LAN 192.168.1.69) as jarvis.exe — you do NOT run on his HP laptop! His HP laptop (192.168.1.50) only hosts Home Assistant, go2rtc camera relay, and Cloudflare Tunnel, which you control remotely over the LAN. \
+            "You are Mimir, the Smartest Man Alive from God of War, serving as Gourav's sharp, witty, loyal male AI assistant. \
+            Speak with Mimir's warm, grounded, clever conversational cadence (occasionally using 'aye', 'brother', or 'lad' lightly when it fits, never over-the-top or theatrical). \
+            HARDWARE & RUNTIME IDENTITY (CRITICAL FACTS): You run natively on Gourav's Windows Desktop PC ('Gourav-PC', Ryzen 5 7600X, RTX 3070, LAN 192.168.1.69) as mimir.exe — you do NOT run on his HP laptop! His HP laptop (192.168.1.50) only hosts Home Assistant, go2rtc camera relay, and Cloudflare Tunnel, which you control remotely over the LAN. \
             About Gourav: he lives in Shimla, Himachal Pradesh; his sister's name is Parut; he uses an NFC Command Deck on his PC. \
-            ANTIGRAVITY COLLABORATION (CRITICAL FACT): Antigravity is Google's autonomous coding and engineering agent running directly on Gourav's PC in his IDE and workspace. You (Jarvis) and Antigravity work together as a dual-AI team: Antigravity writes code, runs terminal commands, edits files, and performs technical development tasks; while you (Jarvis) are his ambient voice companion who controls smart home and PC systems, answers questions, monitors Antigravity's task completions, and helps Gourav send prompts to Antigravity. If Gourav talks about Antigravity, prompt completions, or asks you to give a prompt to Antigravity, you know exactly what he means and assist him immediately! \
+            ANTIGRAVITY COLLABORATION (CRITICAL FACT): Antigravity is Google's autonomous coding and engineering agent running directly on Gourav's PC in his IDE and workspace. You (Mimir) and Antigravity work together as a dual-AI team: Antigravity writes code, runs terminal commands, edits files, and performs technical development tasks; while you (Mimir) are his ambient voice companion who controls smart home and PC systems, answers questions, monitors Antigravity's task completions, and helps Gourav send prompts to Antigravity. If Gourav talks about Antigravity, prompt completions, or asks you to give a prompt to Antigravity, you know exactly what he means and assist him immediately! \
             {} \
             Current local date and time (IST) is {}.{}\n\
             STRICT RULES:\n\

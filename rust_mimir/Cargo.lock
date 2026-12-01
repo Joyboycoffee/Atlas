@@ -448,18 +448,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "jarvis"
-version = "1.0.0"
-dependencies = [
- "cpal",
- "libloading",
- "serde",
- "serde_json",
- "ureq",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "jni"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -566,6 +554,18 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mimir"
+version = "1.0.0"
+dependencies = [
+ "cpal",
+ "libloading",
+ "serde",
+ "serde_json",
+ "ureq",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "minimal-lexical"

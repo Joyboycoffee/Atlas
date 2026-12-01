@@ -4,7 +4,7 @@
 //! 2. State tracking via ConversationService: detects RUN_STATE_RUNNING -> RUN_STATE_IDLE transitions
 //! 3. Clean human summary extraction (filters out CLI tool results, codes, etc.)
 //! 4. Prompt submission to Antigravity (CreateConversation) with voice confirmation workflow
-//! 5. Intent detection for Jarvis so Jarvis understands all questions and instructions about Antigravity!
+//! 5. Intent detection for Mimir so Mimir understands all questions and instructions about Antigravity!
 
 use std::path::PathBuf;
 use std::time::Duration;

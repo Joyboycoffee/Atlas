@@ -1,7 +1,8 @@
 #![windows_subsystem = "windows"]
-//! Jarvis — Ultra-light native Windows Rust voice assistant with "Jarvis" / "Hey Jarvis"
-//! wake words, continuous live Advanced Conversation Mode, speaker self-echo cancellation,
-//! PC telemetry server (:9877), Home Assistant bridge, and safe Windows PC control.
+//! Mimir — Native Windows Rust voice assistant with "Hey Mimir" wake word,
+//! local GPU Mimir voice synthesis (Kokoro + MimirV3 RVC on CUDA), continuous live
+//! Advanced Conversation Mode, speaker self-echo cancellation, PC telemetry server (:9877),
+//! Home Assistant bridge, and safe Windows PC control.
 
 mod antigravity;
 mod audio;
@@ -15,11 +16,11 @@ mod vosk;
 use audio::{
     build_chime_samples, build_soft_pip, drain_mic, floats_to_wav16k, is_self_echo,
     open_wasapi_16k, play_f32_wasapi, record_command_raw, record_command_raw_opts,
-    speak_piper_ryan, SoftMicAgc,
+    speak_mimir, SoftMicAgc,
 };
 #[cfg(test)]
 use brain::strip_wake_prefix;
-use brain::{groq_stt, JarvisBrain};
+use brain::{groq_stt, MimirBrain};
 use ha::HaClient;
 use pc::{execute_pc_action, get_telemetry_snapshot};
 use timer::TimerManager;
@@ -92,6 +93,7 @@ struct SharedState {
     private_mode: AtomicBool,
     base_dir: PathBuf,
     ha_url: String,
+    voice_port: u16,
     hwnd: Mutex<usize>,
     timer_mgr: Arc<Mutex<TimerManager>>,
     pending_announcements: Mutex<VecDeque<AntigravityNotification>>,
@@ -100,7 +102,7 @@ struct SharedState {
 fn log_line(base: &Path, msg: &str) {
     let line = format!("[{}] {}\n", HaClient::now_ist_string(), msg);
     println!("{}", line.trim_end());
-    let log_path = base.join("jarvis.log");
+    let log_path = base.join("mimir.log");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
         let _ = f.write_all(line.as_bytes());
     }
@@ -128,12 +130,12 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 fn run_goodnight(ssh_alias: &str, base: &Path) {
     let _ = Command::new("shutdown.exe")
-        .args(["/s", "/t", "10", "/c", "Jarvis Good Night: Shutting down PC in 10 seconds."])
+        .args(["/s", "/t", "10", "/c", "Mimir Good Night: Shutting down PC in 10 seconds."])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
 
     std::thread::spawn(|| {
-        let title = to_wide("Jarvis - Good Night Countdown (10s)");
+        let title = to_wide("Mimir - Good Night Countdown (10s)");
         let msg = to_wide("Good Night!\n\nYour PC will shut down in 10 seconds.\nClick OK to CANCEL shutdown.");
         let res = unsafe {
             MessageBoxW(
@@ -176,10 +178,10 @@ fn set_tray_tip(hwnd: HWND, state: &SharedState) {
     let adv = state.advanced_mode.load(Ordering::Relaxed);
     let priv_on = state.private_mode.load(Ordering::Relaxed);
     let tip = match (priv_on, adv) {
-        (true, true) => format!("Jarvis [PRIVATE + ADV] ({})", st),
-        (true, false) => format!("Jarvis [PRIVATE OFFLINE] ({})", st),
-        (false, true) => format!("Jarvis [ADVANCED LIVE] ({})", st),
-        (false, false) => format!("Jarvis ({})", st),
+        (true, true) => format!("Mimir [PRIVATE + ADV] ({})", st),
+        (true, false) => format!("Mimir [PRIVATE OFFLINE] ({})", st),
+        (false, true) => format!("Mimir [ADVANCED LIVE] ({})", st),
+        (false, false) => format!("Mimir ({})", st),
     };
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -200,7 +202,7 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
         let listener = loop {
             match TcpListener::bind(&addr) {
                 Ok(l) => {
-                    log_line(&shared.base_dir, &format!("Jarvis HTTP telemetry server listening on {}", addr));
+                    log_line(&shared.base_dir, &format!("Mimir HTTP telemetry server listening on {}", addr));
                     break l;
                 }
                 Err(e) => {
@@ -386,10 +388,51 @@ fn normalize_peak(samples: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+fn ensure_voice_server(base: &Path, voice_port: u16) {
+    let health_url = format!("http://127.0.0.1:{}/health", voice_port);
+    if ureq::get(&health_url).timeout(Duration::from_millis(500)).call().is_ok() {
+        log_line(base, &format!("Mimir neural voice server already running on :{}", voice_port));
+        return;
+    }
+    let py_exe = base.join("voice_env\\Scripts\\python.exe");
+    let srv_py = base.join("voice_server\\mimir_tts_server.py");
+    if !py_exe.exists() || !srv_py.exists() {
+        log_line(base, "Mimir voice_env or mimir_tts_server.py not found; using Piper fallback.");
+        return;
+    }
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(base.join("mimir_tts.log"));
+    let mut cmd = Command::new(&py_exe);
+    cmd.arg(&srv_py)
+        .env("MIMIR_VOICE_PORT", voice_port.to_string())
+        .env("VIRTUAL_ENV", base.join("voice_env").to_string_lossy().to_string())
+        .current_dir(base)
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Ok(f) = log_file {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+        }
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    match cmd.spawn() {
+        Ok(child) => log_line(base, &format!("Started Mimir RTX 3070 voice server (PID {}) on :{}", child.id(), voice_port)),
+        Err(e) => log_line(base, &format!("Failed starting Mimir voice server: {}", e)),
+    }
+}
+
+fn shutdown_voice_server(voice_port: u16) {
+    let url = format!("http://127.0.0.1:{}/shutdown", voice_port);
+    let _ = ureq::post(&url).timeout(Duration::from_millis(400)).send_string("{}");
+}
+
 fn handle_interactive_followup(
     prompt_text: &str,
     mic_rx: &std::sync::mpsc::Receiver<Vec<f32>>,
     agc: &mut SoftMicAgc,
+    voice_port: u16,
     piper_exe: &str,
     ryan_onnx: &str,
     base: &Path,
@@ -399,7 +442,7 @@ fn handle_interactive_followup(
     update_status: &dyn Fn(&str),
 ) -> Option<String> {
     update_status("speaking");
-    let _ = speak_piper_ryan(piper_exe, ryan_onnx, prompt_text);
+    let _ = speak_mimir(voice_port, piper_exe, ryan_onnx, prompt_text);
     drain_mic(mic_rx, Duration::from_millis(480));
 
     update_status("interactive listening");
@@ -421,6 +464,10 @@ fn handle_interactive_followup(
 
 fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     let base = &shared.base_dir;
+    let voice_port = shared.voice_port;
+    let base_voice = base.clone();
+    std::thread::spawn(move || ensure_voice_server(&base_voice, voice_port));
+
     let vosk_model_dir = base.join("models\\vosk-model-small-en-in-0.4");
     let piper_exe = base.join("piper\\piper\\piper.exe").to_string_lossy().to_string();
     let ryan_onnx = base
@@ -447,7 +494,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         .cloned()
         .unwrap_or_else(|| "server".into());
 
-    let mut brain = JarvisBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token))
+    let mut brain = MimirBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token))
         .with_timer_mgr(shared.timer_mgr.clone());
     let wake_chime = build_chime_samples(587.33, 880.00);
     let done_chime = build_chime_samples(659.25, 440.00);
@@ -481,7 +528,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         *shared.mic_name.lock().unwrap() = mic.device_name.clone();
         log_line(
             base,
-            &format!("Jarvis listening on WASAPI [{}] on PC for 'Jarvis' / 'Hey Jarvis'", mic.device_name),
+            &format!("Mimir listening on WASAPI [{}] on PC for 'Hey Mimir'", mic.device_name),
         );
         update_status("listening");
 
@@ -515,6 +562,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     &msg,
                     &mic.rx,
                     &mut agc,
+                    voice_port,
                     &piper_exe,
                     &ryan_onnx,
                     base,
@@ -526,17 +574,17 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     let lower = reply.to_ascii_lowercase();
                     if lower.contains("dismiss") || lower.contains("stop") || lower.contains("cancel") || lower.contains("okay") || lower.contains("thank") || lower.contains("got it") {
                         update_status("speaking");
-                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Timer dismissed.");
+                        let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Timer dismissed.");
                         drain_mic(&mic.rx, Duration::from_millis(480));
                     } else if lower.contains("add") || lower.contains("snooze") || lower.contains("more") {
                         let extra_secs = timer::extract_duration_seconds(&lower).unwrap_or(300);
                         let (_, conf) = shared.timer_mgr.lock().unwrap().add_timer(extra_secs, &timer.label, timer.is_reminder);
                         update_status("speaking");
-                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &conf);
+                        let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &conf);
                         drain_mic(&mic.rx, Duration::from_millis(480));
                     } else if let Ok(brain_reply) = brain.ask(&reply) {
                         update_status("speaking");
-                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &brain_reply);
+                        let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &brain_reply);
                         drain_mic(&mic.rx, Duration::from_millis(480));
                     }
                 }
@@ -588,18 +636,18 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     let llm_dt = t1.elapsed().as_secs_f32();
                                     *shared.last_backend.lock().unwrap() = brain.last_backend.clone();
                                     if brain.last_reply_sensitive {
-                                        log_line(base, &format!("Jarvis [Adv] ({}, {:.2}s): [Private Nectar Link response spoken locally — redacted]", brain.last_backend, llm_dt));
+                                        log_line(base, &format!("Mimir [Adv] ({}, {:.2}s): [Private Nectar Link response spoken locally — redacted]", brain.last_backend, llm_dt));
                                     } else {
                                         log_line(
                                             base,
-                                            &format!("Jarvis [Adv] ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
+                                            &format!("Mimir [Adv] ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
                                         );
                                     }
                                     update_status("speaking");
-                                    if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
+                                    if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
                                         log_line(base, &format!("TTS error: {}", e));
                                     }
-                                    // Flush acoustic reverb + speaker ring-out so Jarvis never hears himself
+                                    // Flush acoustic reverb + speaker ring-out so Mimir never hears himself
                                     let drain_ms = if brain.last_reply_sensitive { 680 } else { 480 };
                                     drain_mic(&mic.rx, Duration::from_millis(drain_ms));
                                     last_tts_reply = reply;
@@ -638,7 +686,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                 }
                                 Err(e) => {
                                     log_line(base, &format!("AI error: {}", e));
-                                    let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Sorry, I had a hiccup processing that.");
+                                    let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Sorry, I had a hiccup processing that.");
                                     drain_mic(&mic.rx, Duration::from_millis(480));
                                 }
                             }
@@ -657,7 +705,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         brain.advanced_mode_active = false;
                         log_line(base, "Advanced Mode auto-exited after 5 minutes of silence.");
                         update_status("speaking");
-                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Five minutes with no speech, returning to wake word standby.");
+                        let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Five minutes with no speech, returning to wake word standby.");
                         drain_mic(&mic.rx, Duration::from_millis(480));
                         last_tts_end = Instant::now();
                         update_status("listening");
@@ -666,7 +714,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 continue;
             }
 
-            // Standby Wake-Word Mode ("Jarvis" / "Hey Jarvis")
+            // Standby Wake-Word Mode ("Hey Mimir")
             let mut manual = false;
             let mut wake_hit = None;
 
@@ -774,15 +822,15 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     let llm_dt = t1.elapsed().as_secs_f32();
                                     *shared.last_backend.lock().unwrap() = brain.last_backend.clone();
                                     if brain.last_reply_sensitive {
-                                        log_line(base, &format!("Jarvis ({}, {:.2}s): [Private Nectar Link response spoken locally — redacted]", brain.last_backend, llm_dt));
+                                        log_line(base, &format!("Mimir ({}, {:.2}s): [Private Nectar Link response spoken locally — redacted]", brain.last_backend, llm_dt));
                                     } else {
                                         log_line(
                                             base,
-                                            &format!("Jarvis ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
+                                            &format!("Mimir ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
                                         );
                                     }
                                     update_status("speaking");
-                                    if let Err(e) = speak_piper_ryan(&piper_exe, &ryan_onnx, &reply) {
+                                    if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
                                         log_line(base, &format!("TTS error: {}", e));
                                     }
                                     let drain_ms = if brain.last_reply_sensitive { 680 } else { 480 };
@@ -816,6 +864,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                             followup_prompt,
                                             &mic.rx,
                                             &mut agc,
+                                            voice_port,
                                             &piper_exe,
                                             &ryan_onnx,
                                             base,
@@ -832,7 +881,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
                                             if is_nothing && !lower.contains("prompt") && !lower.contains("run") && !lower.contains("fix") && !lower.contains("tell") {
                                                 update_status("speaking");
-                                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Glad to help, Gourav! I'll stand by whenever you need me.");
+                                                let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Glad to help, Gourav! I'll stand by whenever you need me.");
                                                 drain_mic(&mic.rx, Duration::from_millis(480));
                                             } else {
                                                 let clean_prompt = antigravity::clean_user_prompt(&user_resp);
@@ -845,6 +894,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                                         &confirm_question,
                                                         &mic.rx,
                                                         &mut agc,
+                                                        voice_port,
                                                         &piper_exe,
                                                         &ryan_onnx,
                                                         base,
@@ -866,29 +916,29 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                                                 match antigravity::send_antigravity_prompt(&hub, &clean_prompt) {
                                                                     Ok(_) => {
                                                                         update_status("speaking");
-                                                                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Prompt confirmed and sent to Antigravity! I'll notify you as soon as it's done.");
+                                                                        let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Prompt confirmed and sent to Antigravity! I'll check in once it's done if you ask.");
                                                                         drain_mic(&mic.rx, Duration::from_millis(480));
                                                                     }
                                                                     Err(e) => {
                                                                         update_status("speaking");
-                                                                        let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &format!("Could not send prompt to Antigravity: {}", e));
+                                                                        let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &format!("Could not send prompt to Antigravity: {}", e));
                                                                         drain_mic(&mic.rx, Duration::from_millis(480));
                                                                     }
                                                                 }
                                                             } else {
                                                                 update_status("speaking");
-                                                                let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Antigravity language server is not currently reachable.");
+                                                                let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Antigravity language server is not currently reachable.");
                                                                 drain_mic(&mic.rx, Duration::from_millis(480));
                                                             }
                                                         } else {
                                                             update_status("speaking");
-                                                            let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, "Cancelled. I won't send anything to Antigravity.");
+                                                            let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Cancelled. I won't send anything to Antigravity.");
                                                             drain_mic(&mic.rx, Duration::from_millis(480));
                                                         }
                                                     }
                                                 } else if let Ok(brain_reply) = brain.ask(&user_resp) {
                                                     update_status("speaking");
-                                                    let _ = speak_piper_ryan(&piper_exe, &ryan_onnx, &brain_reply);
+                                                    let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &brain_reply);
                                                     drain_mic(&mic.rx, Duration::from_millis(480));
                                                 }
                                             }
@@ -897,7 +947,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                 }
                                 Err(e) => {
                                     log_line(base, &format!("AI error: {}", e));
-                                    let _ = speak_piper_ryan(
+                                    let _ = speak_mimir(
+                                        voice_port,
                                         &piper_exe,
                                         &ryan_onnx,
                                         "Sorry, I could not process that right now.",
@@ -909,7 +960,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     }
                     Err(e) => {
                         log_line(base, &format!("STT error: {}", e));
-                        let _ = speak_piper_ryan(
+                        let _ = speak_mimir(
+                            voice_port,
                             &piper_exe,
                             &ryan_onnx,
                             "I could not reach transcription right now.",
@@ -930,10 +982,10 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
         }
     }
-    log_line(base, "Jarvis voice worker exited.");
+    log_line(base, "Mimir voice worker exited.");
 }
 
-fn load_jarvis_tray_icon(hinst: HANDLE) -> HICON {
+fn load_mimir_tray_icon(hinst: HANDLE) -> HICON {
     unsafe {
         let cx = GetSystemMetrics(SM_CXSMICON).max(16);
         let cy = GetSystemMetrics(SM_CYSMICON).max(16);
@@ -1029,7 +1081,7 @@ unsafe extern "system" fn wnd_proc(
                     hmenu,
                     MF_STRING,
                     ID_LISTEN_NOW,
-                    to_wide("Listen Now (Hey Jarvis)").as_ptr(),
+                    to_wide("Listen Now (Hey Mimir)").as_ptr(),
                 );
                 AppendMenuW(
                     hmenu,
@@ -1054,10 +1106,10 @@ unsafe extern "system" fn wnd_proc(
                     hmenu,
                     MF_STRING,
                     ID_OPEN_LOG,
-                    to_wide("View Jarvis Log").as_ptr(),
+                    to_wide("View Mimir Log").as_ptr(),
                 );
                 AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
-                AppendMenuW(hmenu, MF_STRING, ID_EXIT, to_wide("Exit Jarvis").as_ptr());
+                AppendMenuW(hmenu, MF_STRING, ID_EXIT, to_wide("Exit Mimir").as_ptr());
 
                 let mut pt: POINT = std::mem::zeroed();
                 GetCursorPos(&mut pt);
@@ -1096,12 +1148,13 @@ unsafe extern "system" fn wnd_proc(
                         let _ = execute_pc_action("open_url", Some(&st.ha_url), None);
                     }
                     ID_OPEN_LOG => {
-                        let logp = st.base_dir.join("jarvis.log").to_string_lossy().to_string();
+                        let logp = st.base_dir.join("mimir.log").to_string_lossy().to_string();
                         let _ = Command::new("notepad.exe").arg(logp).spawn();
                     }
                     ID_EXIT => {
-                        log_line(&st.base_dir, "Jarvis exit clicked from tray menu.");
+                        log_line(&st.base_dir, "Mimir exit clicked from tray menu.");
                         st.stop.store(true, Ordering::SeqCst);
+                        shutdown_voice_server(st.voice_port);
                         DestroyWindow(hwnd);
                     }
                     _ => {}
@@ -1129,11 +1182,11 @@ fn resolve_base_dir() -> PathBuf {
     if dir.join(".env").exists() {
         return dir;
     }
-    PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas")
+    PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir")
 }
 
 fn main() {
-    let mutex_name = to_wide("Local\\Jarvis_Voice_Assistant_Single");
+    let mutex_name = to_wide("Local\\Mimir_Voice_Assistant_Single");
     let _mutex = unsafe { CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
     if unsafe { GetLastError() } == 183 {
         return;
@@ -1150,10 +1203,15 @@ fn main() {
         .cloned()
         .unwrap_or_else(|| "http://192.168.1.50:8123".into());
     let http_port: u16 = env
-        .get("JARVIS_HTTP_PORT")
+        .get("MIMIR_HTTP_PORT")
+        .or_else(|| env.get("JARVIS_HTTP_PORT"))
         .or_else(|| env.get("ATLAS_HTTP_PORT"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(9877);
+    let voice_port: u16 = env
+        .get("MIMIR_VOICE_PORT")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9878);
 
     let timer_mgr = Arc::new(Mutex::new(TimerManager::new()));
     let shared = Arc::new(SharedState {
@@ -1166,6 +1224,7 @@ fn main() {
         private_mode: AtomicBool::new(false),
         base_dir: base_dir.clone(),
         ha_url,
+        voice_port,
         hwnd: Mutex::new(0),
         timer_mgr: timer_mgr.clone(),
         pending_announcements: Mutex::new(VecDeque::new()),
@@ -1180,7 +1239,7 @@ fn main() {
 
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let cls = to_wide("JarvisNativeTrayWnd");
+        let cls = to_wide("MimirNativeTrayWnd");
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wnd_proc),
@@ -1197,7 +1256,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
-            to_wide("Jarvis").as_ptr(),
+            to_wide("Mimir").as_ptr(),
             0,
             0,
             0,
@@ -1210,7 +1269,7 @@ fn main() {
         );
         *shared.hwnd.lock().unwrap() = hwnd as usize;
 
-        let icon = load_jarvis_tray_icon(hinst);
+        let icon = load_mimir_tray_icon(hinst);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -1218,7 +1277,7 @@ fn main() {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = icon;
-        let tip = "Jarvis (starting)";
+        let tip = "Mimir (starting)";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
             *dst = src;
         }
@@ -1230,7 +1289,8 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        log_line(&shared.base_dir, "Jarvis UI loop exited.");
+        shutdown_voice_server(voice_port);
+        log_line(&shared.base_dir, "Mimir UI loop exited.");
         nid.uFlags = 0;
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyIcon(icon);
@@ -1287,9 +1347,10 @@ mod tests {
             "Good afternoon Gawruv, Gawruv's PC is cool."
         );
         assert_eq!(audio::format_for_speech("gourav"), "Gawruv");
-        assert_eq!(strip_wake_prefix("Jarvis, open Valorant"), "open Valorant");
+        assert_eq!(audio::format_for_speech("Mimir is ready"), "Mee-meer is ready");
+        assert_eq!(strip_wake_prefix("Hey Mimir, open Valorant"), "open Valorant");
         assert_eq!(
-            strip_wake_prefix("Hey Jarvis. What time is sunrise?"),
+            strip_wake_prefix("Hey Mimir. What time is sunrise?"),
             "What time is sunrise?"
         );
         // Self-echo suppression checks
@@ -1308,22 +1369,22 @@ mod tests {
     }
 
     #[test]
-    fn test_vosk_jarvis_no_false_positives() {
+    fn test_vosk_mimir_no_false_positives() {
         let _guard = VOSK_TEST_LOCK.lock().unwrap();
-        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
+        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");
         let vosk_dir = base.join("models\\vosk-model-small-en-in-0.4");
         let mut spotter = VoskWakeSpotter::new(&base, &vosk_dir).expect("vosk init");
 
         for (phrase, expect) in [
-            ("Jarvis", true),
-            ("Hey Jarvis", true),
-            ("Hey Jarvis, how is the weather today?", true),
-            ("Jarvis open Valorant", true),
+            ("Hey Mee-meer", true),
+            ("Hey Mee-meer, how is the weather today?", true),
+            ("Hey Mee-meer, open Valorant", true),
+            ("Mee-meer", false),
             ("Hey", false),
             ("Hey guys welcome back to the video", false),
+            ("Remember to look in the mirror", false),
+            ("Hey Amir how are you", false),
             ("Playing sound through my speakers", false),
-            ("Customer service is nervous about this", false),
-            ("Java update is always annoying in the office", false),
             ("Come to the TV", false),
         ] {
             spotter.reset();
@@ -1350,13 +1411,13 @@ mod tests {
                 }
             }
             println!(
-                "0.008x Vosk Jarvis | {:44} | expect={} | hits={:?}",
+                "0.008x Vosk Mimir | {:44} | expect={} | hits={:?}",
                 phrase, expect, hits
             );
             assert_eq!(
                 !hits.is_empty(),
                 expect,
-                "Failed Jarvis Vosk check for '{}'",
+                "Failed Mimir Vosk check for '{}'",
                 phrase
             );
         }
@@ -1418,7 +1479,7 @@ mod tests {
         println!("PC stats: {}", stats);
         assert_eq!(stats["online"], true);
         assert_eq!(stats["ok"], true);
-        assert_eq!(stats["assistant"], "Jarvis");
+        assert_eq!(stats["assistant"], "Mimir");
         assert!(stats["ram_total_gb"].as_f64().unwrap_or(0.0) > 1.0);
 
         let apps = execute_pc_action("list_apps", None, None);
@@ -1462,21 +1523,21 @@ mod tests {
 
     #[test]
     fn test_ha_and_groq_brain_pc_identity_and_advanced_mode() {
-        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
+        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");
         let env = load_env(&base.join(".env"));
         let mut ha = HaClient::new(env["HA_URL"].clone(), env["HA_TOKEN"].clone());
         let summary = ha.get_summary();
         assert!(summary.contains("Next sunrise"), "Missing sunrise");
         assert!(summary.contains("Daily weather forecast"), "Missing forecast");
 
-        let mut brain = JarvisBrain::new(env["GROQ_API_KEY"].clone(), ha);
+        let mut brain = MimirBrain::new(env["GROQ_API_KEY"].clone(), ha);
         let ans_host = brain
             .ask("Which computer are you currently running on? My HP laptop or my Windows PC?")
             .expect("host ask failed");
         println!("Identity reply ({}): {}", brain.last_backend, ans_host);
         assert!(
             ans_host.to_ascii_lowercase().contains("pc") || ans_host.to_ascii_lowercase().contains("desktop"),
-            "Expected Jarvis to confirm running on PC, got: {}",
+            "Expected Mimir to confirm running on PC, got: {}",
             ans_host
         );
 
@@ -1560,7 +1621,7 @@ mod tests {
         assert_eq!(health["api_reachable"], true);
 
         // Zero-cloud test: INVALID_CLOUD_KEY proves neither notifications/OTPs nor Private Mode call Groq
-        let mut isolated_brain = JarvisBrain::new(
+        let mut isolated_brain = MimirBrain::new(
             "INVALID_CLOUD_KEY".into(),
             HaClient::new(String::new(), String::new()),
         );
@@ -1592,7 +1653,7 @@ mod tests {
         assert!(r_stats.contains("CPU"));
 
         let _guard = VOSK_TEST_LOCK.lock().unwrap();
-        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas");
+        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");
         let vosk_dir = base.join("models\\vosk-model-small-en-in-0.4");
         let mut spotter = VoskWakeSpotter::new(&base, &vosk_dir).expect("vosk init");
         let speech = piper_synth_16k_test(&base, "read my notifications");
@@ -1609,10 +1670,10 @@ mod tests {
 
     #[test]
     fn test_timers_and_antigravity_notifications() {
-        let env = load_env(&PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas\.env"));
+        let env = load_env(&PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir\.env"));
         let ha = HaClient::new("http://127.0.0.1:8123".into(), "".into());
         let timer_mgr = Arc::new(Mutex::new(TimerManager::new()));
-        let mut brain = JarvisBrain::new(env["GROQ_API_KEY"].clone(), ha).with_timer_mgr(timer_mgr.clone());
+        let mut brain = MimirBrain::new(env["GROQ_API_KEY"].clone(), ha).with_timer_mgr(timer_mgr.clone());
 
         // 1. Test "Can you set a timer for 5 minutes please?"
         let r1 = brain.ask("Can you set a timer for 5 minutes please?").expect("timer set failed");
@@ -1652,20 +1713,21 @@ mod tests {
             manual_trigger: AtomicBool::new(false),
             advanced_mode: AtomicBool::new(false),
             private_mode: AtomicBool::new(false),
-            base_dir: PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Atlas"),
+            base_dir: PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir"),
             ha_url: "".into(),
+            voice_port: 9878,
             hwnd: Mutex::new(0),
             timer_mgr: timer_mgr.clone(),
             pending_announcements: Mutex::new(VecDeque::new()),
         });
 
         shared.pending_announcements.lock().unwrap().push_back(AntigravityNotification {
-            summary: "Done updating Jarvis.".into(),
+            summary: "Done updating Mimir.".into(),
             question: "Would you like to hear what was done?".into(),
             details: "".into(),
         });
         assert_eq!(shared.pending_announcements.lock().unwrap().len(), 1);
         let popped = shared.pending_announcements.lock().unwrap().pop_front().unwrap();
-        assert_eq!(popped.summary, "Done updating Jarvis.");
+        assert_eq!(popped.summary, "Done updating Mimir.");
     }
 }

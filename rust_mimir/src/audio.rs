@@ -1,7 +1,7 @@
-//! Native Windows WASAPI mic capture + WASAPI speaker playback + raw RMS endpointing + Piper male voice.
+//! Native Windows WASAPI mic capture + WASAPI speaker playback + raw RMS endpointing + Mimir local voice synthesis.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -204,11 +204,46 @@ pub fn format_for_speech(text: &str) -> String {
                 continue;
             }
         }
+        if at_start && rem.len() >= 5 && rem[..5].eq_ignore_ascii_case("mimir") {
+            let after = bytes.get(i + 5).copied();
+            if after.map_or(true, |b| !b.is_ascii_alphanumeric()) {
+                out.push_str("Mee-meer");
+                i += 5;
+                continue;
+            }
+        }
         let ch = rem.chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
     out
+}
+
+pub fn speak_mimir(voice_port: u16, piper_exe: &str, model_onnx: &str, text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let spoken = format_for_speech(text);
+    let url = format!("http://127.0.0.1:{}/tts", voice_port);
+    if let Ok(resp) = ureq::post(&url)
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(10))
+        .send_json(serde_json::json!({"text": spoken}))
+    {
+        let sr: u32 = resp
+            .header("X-Sample-Rate")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32000);
+        let mut raw = Vec::new();
+        if resp.into_reader().read_to_end(&mut raw).is_ok() && raw.len() >= 100 {
+            let mono: Vec<f32> = raw
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect();
+            return play_f32_wasapi(&mono, sr);
+        }
+    }
+    speak_piper_ryan(piper_exe, model_onnx, text)
 }
 
 pub fn speak_piper_ryan(piper_exe: &str, model_onnx: &str, text: &str) -> Result<(), String> {
@@ -417,7 +452,7 @@ pub fn drain_mic(rx: &mpsc::Receiver<Vec<f32>>, dur: Duration) {
     while rx.try_recv().is_ok() {}
 }
 
-/// Filters out accidental residual self-echo from speakers right after Jarvis speaks.
+/// Filters out accidental residual self-echo from speakers right after Mimir speaks.
 pub fn is_self_echo(stt_text: &str, last_reply: &str) -> bool {
     let norm = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_alphanumeric())
@@ -431,7 +466,7 @@ pub fn is_self_echo(stt_text: &str, last_reply: &str) -> bool {
         return false;
     }
     let stt_lower = stt_text.to_ascii_lowercase();
-    for ctrl in ["jarvis", "turn off", "exit advanced", "stop listening", "good night"] {
+    for ctrl in ["mimir", "turn off", "exit advanced", "stop listening", "good night"] {
         if stt_lower.contains(ctrl) {
             return false;
         }

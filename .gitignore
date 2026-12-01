@@ -3,17 +3,22 @@
 *.log
 
 # Compiled Binaries & Build Artifacts
-rust_atlas/target/
+rust_mimir/target/
 *.exe
 *.dll
 *.pdb
 
-# Downloaded Models & Piper TTS Runtime
+# Downloaded Models, Voice Env & Runtimes
 models/
 piper/
+voice_env/
 native/
 *.gguf
 *.onnx
+*.pth
+*.index
 *.tar.bz2
 *.zip
-atlas_keywords.txt
+mimir_keywords.txt
+__pycache__/
+*.pyc

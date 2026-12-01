@@ -1,4 +1,4 @@
-//! Native In-Memory Timer & Reminder Engine for Jarvis.
+//! Native In-Memory Timer & Reminder Engine for Mimir.
 //! Handles natural language timer requests ("set a timer for 5 minutes", "remind me in 10 minutes to take medicine",
 //! "cancel timer", "how much time is left") with instant local processing and background countdown alerts.
 
