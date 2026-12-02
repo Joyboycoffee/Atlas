@@ -274,6 +274,49 @@ impl CalendarManager {
     }
 }
 
+fn parse_ics_dtstart_ist(dtstart: &str) -> Option<(String, Option<String>)> {
+    let s = dtstart.trim();
+    if s.len() < 8 {
+        return None;
+    }
+    let Some(tpos) = s.find('T') else {
+        return Some((s[0..8].to_string(), None));
+    };
+    let dpart = &s[..tpos];
+    let tpart = &s[tpos + 1..];
+    if dpart.len() < 8 || tpart.len() < 4 {
+        return None;
+    }
+    let yr = dpart[0..4].parse::<i64>().ok()?;
+    let mo = dpart[4..6].parse::<i64>().ok()?;
+    let da = dpart[6..8].parse::<i64>().ok()?;
+    let hh = tpart[0..2].parse::<i64>().ok()?;
+    let mm = tpart[2..4].parse::<i64>().ok()?;
+    let ss = if tpart.len() >= 6 && tpart[4..6].chars().all(|c| c.is_ascii_digit()) {
+        tpart[4..6].parse::<i64>().ok().unwrap_or(0)
+    } else {
+        0
+    };
+
+    if s.ends_with('Z') {
+        let ist = crate::ha::days_from_civil(yr, mo, da) * 86400
+            + hh * 3600
+            + mm * 60
+            + ss
+            + 19800;
+        let (iy, im, id) = crate::ha::civil_from_days(ist.div_euclid(86400));
+        let rem = ist.rem_euclid(86400);
+        let ih = (rem / 3600) as u32;
+        let imin = ((rem % 3600) / 60) as u32;
+        return Some((
+            format!("{:04}{:02}{:02}", iy, im, id),
+            Some(format_clock_12h(ih, imin)),
+        ));
+    }
+
+    Some((dpart[0..8].to_string(), Some(format_clock_12h(hh as u32, mm as u32))))
+}
+
 fn parse_ics_for_date(ics: &str, target_ymd: &str) -> Vec<(Option<String>, String)> {
     let target_compact = target_ymd.replace('-', "");
     let mut out = Vec::new();
@@ -288,25 +331,21 @@ fn parse_ics_for_date(ics: &str, target_ymd: &str) -> Vec<(Option<String>, Strin
             summary.clear();
             dtstart.clear();
         } else if line == "END:VEVENT" {
-            if in_ev && !summary.is_empty() && dtstart.starts_with(&target_compact) {
-                let tm = if let Some(tpos) = dtstart.find('T') {
-                    let tpart = &dtstart[tpos + 1..];
-                    if tpart.len() >= 4 {
-                        let hh = tpart[0..2].parse::<u32>().ok();
-                        let mm = tpart[2..4].parse::<u32>().ok();
-                        hh.zip(mm).map(|(h, m)| format_clock_12h(h, m))
-                    } else {
-                        None
+            if in_ev && !summary.is_empty() {
+                if let Some((ev_ymd_compact, tm)) = parse_ics_dtstart_ist(&dtstart) {
+                    if ev_ymd_compact == target_compact {
+                        out.push((tm, summary.clone()));
                     }
-                } else {
-                    None
-                };
-                out.push((tm, summary.clone()));
+                }
             }
             in_ev = false;
         } else if in_ev {
             if let Some(val) = line.strip_prefix("SUMMARY:") {
-                summary = val.replace("\\,", ",").trim().to_string();
+                summary = val
+                    .replace("\\,", ",")
+                    .replace("\\;", ";")
+                    .trim()
+                    .to_string();
             } else if let Some(rest) = line.strip_prefix("DTSTART") {
                 if let Some((_, val)) = rest.split_once(':') {
                     dtstart = val.trim().to_string();
@@ -439,5 +478,49 @@ fn extract_event_title(norm: &str) -> String {
         "scheduled event".to_string()
     } else {
         clean.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ics_for_date;
+
+    #[test]
+    fn test_parse_ics_utc_to_ist_and_all_day() {
+        let ics = "\
+BEGIN:VCALENDAR
+BEGIN:VEVENT
+DTSTART:20261202T190000Z
+SUMMARY:Midnight IST call
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20261202T093000Z
+SUMMARY:Afternoon sync
+END:VEVENT
+BEGIN:VEVENT
+DTSTART;VALUE=DATE:20261225
+SUMMARY:Christmas Day
+END:VEVENT
+BEGIN:VEVENT
+DTSTART;TZID=Asia/Kolkata:20261202T200000
+SUMMARY:Dinner\\, family
+END:VEVENT
+END:VCALENDAR
+";
+        let dec2 = parse_ics_for_date(ics, "2026-12-02");
+        assert_eq!(
+            dec2,
+            vec![
+                (Some("3:00 PM".to_string()), "Afternoon sync".to_string()),
+                (Some("8:00 PM".to_string()), "Dinner, family".to_string()),
+            ]
+        );
+        let dec3 = parse_ics_for_date(ics, "2026-12-03");
+        assert_eq!(
+            dec3,
+            vec![(Some("12:30 AM".to_string()), "Midnight IST call".to_string())]
+        );
+        let xmas = parse_ics_for_date(ics, "2026-12-25");
+        assert_eq!(xmas, vec![(None, "Christmas Day".to_string())]);
     }
 }

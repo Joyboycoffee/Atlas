@@ -87,9 +87,9 @@ impl VoskWakeSpotter {
             return Err(format!("vosk_model_new failed for {}", model_dir.display()));
         }
 
-        // Strict grammar: supports "Hey Mimir/Memeir/Meemir" and standalone "Memeir/Meemir/Mimir" ("me/may mere/mirror") with rich phonetic distractor traps + [unk]
+        // Strict grammar: ONLY triggers on "Hey" + wake word ("Hey Mimir/Memeir/Meemir" -> "hey me/may mere/mirror"), plus distractor traps + [unk]
         let grm = CString::new(
-            r#"["hey me mere", "hey me mirror", "hey may mere", "hey may mirror", "me mere", "me mirror", "may mere", "may mirror", "hey", "me", "may", "mere", "mirror", "amir", "premier", "hello", "alright", "memory", "remember", "mimic", "maybe", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "there", "what", "like", "know", "think", "good", "first", "welcome", "to", "the", "look", "in", "[unk]"]"#,
+            r#"["hey me mere", "hey me mirror", "hey may mere", "hey may mirror", "hey", "me", "may", "mere", "mirror", "amir", "premier", "hello", "alright", "memory", "remember", "mimic", "maybe", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "there", "what", "like", "know", "think", "good", "first", "welcome", "to", "the", "look", "in", "[unk]"]"#,
         )
         .unwrap();
         let rec = unsafe { fn_rec_new_grm(model, 16000.0, grm.as_ptr()) };
@@ -142,11 +142,8 @@ impl VoskWakeSpotter {
                 Err(_) => return None,
             };
 
-            let is_wake_pair = |w0: &str, w1: &str| -> bool {
-                (w0 == "me" || w0 == "may") && (w1 == "mere" || w1 == "mirror")
-            };
             let is_wake_triple = |w0: &str, w1: &str, w2: &str| -> bool {
-                w0 == "hey" && is_wake_pair(w1, w2)
+                w0 == "hey" && (w1 == "me" || w1 == "may") && (w2 == "mere" || w2 == "mirror")
             };
 
             if done != 0 {
@@ -168,21 +165,6 @@ impl VoskWakeSpotter {
                                 });
                             }
                         }
-                        if i + 1 < arr.len() {
-                            let w0 = arr[i]["word"].as_str().unwrap_or("");
-                            let w1 = arr[i + 1]["word"].as_str().unwrap_or("");
-                            let c0 = arr[i]["conf"].as_f64().unwrap_or(0.0);
-                            let c1 = arr[i + 1]["conf"].as_f64().unwrap_or(0.0);
-                            // Standalone "Memeir" / "Meemir" / "Mimir" without "Hey"
-                            if is_wake_pair(w0, w1) && c0 >= 0.22 && c1 >= 0.35 {
-                                let has_trailing = arr.len() > i + 2;
-                                (self.fn_reset)(self.rec);
-                                return Some(WakeHit {
-                                    tag: "Mimir".to_string(),
-                                    has_trailing_speech: has_trailing,
-                                });
-                            }
-                        }
                     }
                 }
             } else if let Some(pt) = v["partial"].as_str() {
@@ -197,19 +179,6 @@ impl VoskWakeSpotter {
                         (self.fn_reset)(self.rec);
                         return Some(WakeHit {
                             tag: "HeyMimir".to_string(),
-                            has_trailing_speech: has_trailing,
-                        });
-                    }
-                } else if let Some(i) = (0..=words.len().saturating_sub(2))
-                    .find(|&i| words.len() >= 2 && is_wake_pair(words[i], words[i + 1]))
-                {
-                    let has_trailing = words.len() > i + 2;
-                    self.partial_streak = self.partial_streak.saturating_add(1);
-                    if self.partial_streak >= 2 {
-                        self.partial_streak = 0;
-                        (self.fn_reset)(self.rec);
-                        return Some(WakeHit {
-                            tag: "Mimir".to_string(),
                             has_trailing_speech: has_trailing,
                         });
                     }
