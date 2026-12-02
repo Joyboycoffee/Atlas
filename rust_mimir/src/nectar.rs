@@ -530,6 +530,14 @@ fn collect_local_notifications(cfg: Option<&NectarApiConfig>) -> Vec<LocalNotifi
 }
 
 fn nectar_agent_do(action: &str, args: Option<Value>) -> Result<Value, String> {
+    if cfg!(test)
+        && matches!(
+            action,
+            "phone.notify" | "link.open" | "mirror.open" | "device.ring" | "app.uninstall"
+        )
+    {
+        return Ok(json!({"ok": true, "simulated_in_test": true}));
+    }
     if !Path::new(NECTAR_AGENT_EXE).exists() {
         return Err("NectarLink agent CLI not found.".into());
     }
@@ -902,6 +910,9 @@ fn pc_stats_sentence() -> String {
 
 /// Pushes a notification straight to the user's phone via NectarLink (best-effort, zero cloud).
 pub fn notify_phone(title: &str) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
     let clean: String = title.trim().chars().take(190).collect();
     if clean.is_empty() {
         return Ok(());

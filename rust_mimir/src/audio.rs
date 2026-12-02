@@ -396,12 +396,13 @@ impl SoftMicAgc {
                 (0.985 * self.baseline_raw_rms + 0.015 * raw_rms).clamp(0.00025, 0.0085);
         }
 
-        if chunk_peak > self.peak_env {
-            self.peak_env = 0.35 * self.peak_env + 0.65 * chunk_peak;
+        let eff_env = chunk_peak.min((raw_rms * 2.8).max(self.baseline_raw_rms * 2.5));
+        if eff_env > self.peak_env {
+            self.peak_env = 0.45 * self.peak_env + 0.55 * eff_env;
         } else {
-            self.peak_env = (0.92 * self.peak_env)
+            self.peak_env = (0.78 * self.peak_env)
                 .max(self.baseline_raw_rms * 2.5)
-                .max(0.0030);
+                .max(0.0025);
         }
 
         let target_gain = (0.58 / self.peak_env).clamp(1.0, 68.0);

@@ -87,9 +87,9 @@ impl VoskWakeSpotter {
             return Err(format!("vosk_model_new failed for {}", model_dir.display()));
         }
 
-        // Strict grammar: supports short "Hey Mimir/Mi-mir/Mih-mir/Mim-ir/Mim-mur" and long "Hey Mee-meer/May-mere" without standalone dead-ends, plus distractors + [unk]
+        // Strict grammar: casual/short "Hey Mimir" paths + non-"hey" twin distractors ("may mere", "me mere", "my mere", "miller", "amir", "member") so standalone M-words never force a phantom "hey"
         let grm = CString::new(
-            r#"["hey mi mere", "hey mi mirror", "hey mi meer", "hey my mere", "hey my mirror", "hey my meer", "hey me mere", "hey me mirror", "hey me meer", "hey may mere", "hey may mirror", "hey may meer", "hey miller", "hey mira", "hey member", "hey remember", "hey amir", "hey my friend", "hey wait", "hey guys", "hey look", "hey what", "hey there", "hey", "i", "am", "remember", "mirror", "amir", "premier", "hello", "alright", "mimic", "maybe", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "there", "what", "like", "know", "think", "good", "first", "welcome", "to", "the", "look", "in", "friend", "wait", "a", "minute", "of", "how", "are", "you", "[unk]"]"#,
+            r#"["hey mi mere", "hey mi mirror", "hey mi meer", "hey my mere", "hey my mirror", "hey my meer", "hey me mere", "hey me mirror", "hey me meer", "hey may mere", "hey may mirror", "hey may meer", "hey miller", "hey mira", "hey member", "hey mirror", "hey mere", "hey meer", "hey amir", "may mere", "me mere", "my mere", "mi mere", "miller", "mira", "member", "amir", "hey remember", "hey wait", "hey guys", "hey look", "hey what", "hey there", "i am a", "can you", "check my", "my friend", "in the mirror", "at the mirror", "on the mirror", "hey", "i", "am", "can", "check", "remember", "mirror", "premier", "hello", "alright", "mimic", "maybe", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "there", "what", "like", "know", "think", "good", "first", "welcome", "to", "the", "look", "in", "at", "on", "friend", "wait", "a", "minute", "of", "how", "are", "you", "fan", "turn", "off", "[unk]"]"#,
         )
         .unwrap();
         let rec = unsafe { fn_rec_new_grm(model, 16000.0, grm.as_ptr()) };
@@ -142,69 +142,19 @@ impl VoskWakeSpotter {
                 Err(_) => return None,
             };
 
-            let is_wake_triple = |w0: &str, w1: &str, w2: &str| -> bool {
-                w0 == "hey"
-                    && matches!(w1, "mi" | "my" | "me" | "may")
-                    && matches!(w2, "mere" | "mirror" | "meer")
-            };
-            let is_wake_fused = |w0: &str, w1: &str| -> bool {
-                w0 == "hey" && matches!(w1, "miller" | "mira" | "member")
-            };
-
             if done != 0 {
                 self.partial_streak = 0;
-                if let Some(arr) = v["result"].as_array() {
-                    for i in 0..arr.len() {
-                        if i + 2 < arr.len() {
-                            let w0 = arr[i]["word"].as_str().unwrap_or("");
-                            let w1 = arr[i + 1]["word"].as_str().unwrap_or("");
-                            let w2 = arr[i + 2]["word"].as_str().unwrap_or("");
-                            let c0 = arr[i]["conf"].as_f64().unwrap_or(0.0);
-                            let c1 = arr[i + 1]["conf"].as_f64().unwrap_or(0.0);
-                            let c2 = arr[i + 2]["conf"].as_f64().unwrap_or(0.0);
-                            if is_wake_triple(w0, w1, w2) && c0 >= 0.35 && c1 >= 0.22 && c2 >= 0.35 {
-                                let has_trailing = arr.len() > i + 3;
-                                (self.fn_reset)(self.rec);
-                                return Some(WakeHit {
-                                    tag: "HeyMimir".to_string(),
-                                    has_trailing_speech: has_trailing,
-                                });
-                            }
-                        }
-                        if i + 1 < arr.len() {
-                            let w0 = arr[i]["word"].as_str().unwrap_or("");
-                            let w1 = arr[i + 1]["word"].as_str().unwrap_or("");
-                            let c0 = arr[i]["conf"].as_f64().unwrap_or(0.0);
-                            let c1 = arr[i + 1]["conf"].as_f64().unwrap_or(0.0);
-                            if is_wake_fused(w0, w1) && c0 >= 0.50 && c1 >= 0.55 {
-                                let has_trailing = arr.len() > i + 2;
-                                (self.fn_reset)(self.rec);
-                                return Some(WakeHit {
-                                    tag: "HeyMimir".to_string(),
-                                    has_trailing_speech: has_trailing,
-                                });
-                            }
-                        }
-                    }
+                if let Some(hit) = Self::match_result_json(&v, true) {
+                    (self.fn_reset)(self.rec);
+                    return Some(hit);
                 }
             } else if let Some(pt) = v["partial"].as_str() {
                 let words: Vec<&str> = pt.split_whitespace().collect();
-                if let Some(i) = (0..=words.len().saturating_sub(3))
-                    .find(|&i| words.len() >= 3 && is_wake_triple(words[i], words[i + 1], words[i + 2]))
-                {
-                    let has_trailing = words.len() > i + 3;
-                    self.partial_streak = 0;
-                    (self.fn_reset)(self.rec);
-                    return Some(WakeHit {
-                        tag: "HeyMimir".to_string(),
-                        has_trailing_speech: has_trailing,
-                    });
-                } else if let Some(i) = (0..=words.len().saturating_sub(2))
-                    .find(|&i| words.len() >= 2 && is_wake_fused(words[i], words[i + 1]))
-                {
-                    let has_trailing = words.len() > i + 2;
+                if let Some((wlen, has_trailing)) = Self::match_word_slice(&words, None, false) {
                     self.partial_streak = self.partial_streak.saturating_add(1);
-                    if self.partial_streak >= 2 {
+                    if (wlen == 3 && (has_trailing || self.partial_streak >= 2))
+                        || (wlen == 2 && self.partial_streak >= 2)
+                    {
                         self.partial_streak = 0;
                         (self.fn_reset)(self.rec);
                         return Some(WakeHit {
@@ -218,6 +168,72 @@ impl VoskWakeSpotter {
             }
         }
         None
+    }
+
+    /// Forces Vosk to finalize any pending casual speech after a short 320ms silence pause.
+    pub fn finalize_speech(&mut self) -> Option<WakeHit> {
+        unsafe {
+            let json_ptr = (self.fn_final_result)(self.rec);
+            let hit = if !json_ptr.is_null() {
+                let s = CStr::from_ptr(json_ptr).to_string_lossy();
+                serde_json::from_str::<serde_json::Value>(&s)
+                    .ok()
+                    .and_then(|v| Self::match_result_json(&v, true))
+            } else {
+                None
+            };
+            self.partial_streak = 0;
+            (self.fn_reset)(self.rec);
+            hit
+        }
+    }
+
+    fn match_word_slice(words: &[&str], confs: Option<&[f64]>, allow_member: bool) -> Option<(usize, bool)> {
+        for i in 0..words.len() {
+            if i + 2 < words.len()
+                && words[i] == "hey"
+                && matches!(words[i + 1], "mi" | "my" | "me" | "may")
+                && matches!(words[i + 2], "mere" | "mirror" | "meer")
+            {
+                let ok = confs.map_or(true, |c| c[i] >= 0.45 && c[i + 1] >= 0.18 && c[i + 2] >= 0.25);
+                if ok {
+                    return Some((3, words.len() > i + 3));
+                }
+            }
+            if i + 1 < words.len()
+                && words[i] == "hey"
+                && matches!(words[i + 1], "miller" | "mira" | "member" | "mirror" | "mere" | "meer" | "amir")
+            {
+                if words[i + 1] == "member" && !allow_member {
+                    continue;
+                }
+                let (min_c0, min_c1) = if words[i + 1] == "member" {
+                    // Guard against casual "I am a member of..." false matches on unstressed "a member"
+                    if words.get(i + 2).map_or(false, |&w| matches!(w, "of" | "in" | "for" | "this" | "at" | "on")) {
+                        continue;
+                    }
+                    (0.50, 0.45)
+                } else {
+                    (0.45, 0.28)
+                };
+                let ok = confs.map_or(true, |c| c[i] >= min_c0 && c[i + 1] >= min_c1);
+                if ok {
+                    return Some((2, words.len() > i + 2));
+                }
+            }
+        }
+        None
+    }
+
+    fn match_result_json(v: &serde_json::Value, allow_member: bool) -> Option<WakeHit> {
+        let arr = v["result"].as_array()?;
+        let words: Vec<&str> = arr.iter().map(|x| x["word"].as_str().unwrap_or("")).collect();
+        let confs: Vec<f64> = arr.iter().map(|x| x["conf"].as_f64().unwrap_or(0.0)).collect();
+        let (_, has_trailing) = Self::match_word_slice(&words, Some(&confs), allow_member)?;
+        Some(WakeHit {
+            tag: "HeyMimir".to_string(),
+            has_trailing_speech: has_trailing,
+        })
     }
 
     pub fn reset(&mut self) {

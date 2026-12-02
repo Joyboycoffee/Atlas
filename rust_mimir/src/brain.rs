@@ -680,9 +680,6 @@ impl MimirBrain {
                     false,
                     Some(&self.ha),
                 );
-                if notify {
-                    let _ = crate::nectar::notify_phone(&format!("Scheduled: {}", title));
-                }
                 return json!({"ok": true, "message": msg});
             } else if act == "remove" {
                 let title = args["title"].as_str().unwrap_or("");
@@ -843,9 +840,6 @@ impl MimirBrain {
                         repeat_daily,
                         Some(&self.ha),
                     );
-                    if notify_phone {
-                        let _ = crate::nectar::notify_phone(&format!("Scheduled: {}", title));
-                    }
                     conf
                 }
                 CalendarIntent::RemoveEvent { query } => {

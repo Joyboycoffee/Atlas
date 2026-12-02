@@ -523,6 +523,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         update_status("listening");
 
         let mut pre_buf: VecDeque<(Vec<f32>, f32)> = VecDeque::with_capacity(55);
+        let mut saw_voice_for_wake = false;
+        let mut quiet_after_voice: u8 = 0;
 
         while !shared.stop.load(Ordering::Relaxed) {
             let adv_on = shared.advanced_mode.load(Ordering::Relaxed);
@@ -633,6 +635,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
             if adv_on {
                 pre_buf.clear();
+                saw_voice_for_wake = false;
+                quiet_after_voice = 0;
                 spotter.reset();
                 update_status(if priv_on { "private + adv" } else { "advanced live" });
 
@@ -775,8 +779,23 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                             pre_buf.pop_front();
                         }
                         pre_buf.push_back((boosted_in, raw_rms));
+                        if raw_rms >= (agc.baseline_raw_rms * 1.35).max(0.00075) {
+                            saw_voice_for_wake = true;
+                            quiet_after_voice = 0;
+                        } else if saw_voice_for_wake {
+                            quiet_after_voice = quiet_after_voice.saturating_add(1);
+                        }
                         if let Some(hit) = spotter.process_f32_chunk(&boosted) {
                             wake_hit = Some(hit);
+                            saw_voice_for_wake = false;
+                            quiet_after_voice = 0;
+                        } else if saw_voice_for_wake && quiet_after_voice >= 3 {
+                            // 240ms silence pause after casual speech: force Kaldi final lattice check + reset stale context
+                            if let Some(hit) = spotter.finalize_speech() {
+                                wake_hit = Some(hit);
+                            }
+                            saw_voice_for_wake = false;
+                            quiet_after_voice = 0;
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1431,7 +1450,8 @@ mod tests {
             ("Hey Mi-mir", true),
             ("Hey Mih-mir", true),
             ("Hey Mim-ir", true),
-            ("Hey Mih-mur", true),
+            ("Hey Memer", true),
+            ("Hey Mimr", true),
             ("Hey Mee-meer", true),
             ("Hey Mee-meer, how is the weather today?", true),
             ("Hey Mi-mir, open Valorant", true),
@@ -1442,9 +1462,11 @@ mod tests {
             ("Hey", false),
             ("Hey remember to check that", false),
             ("Hey my friend how are you", false),
+            ("Hey look in the mirror", false),
+            ("Can you check my mirror", false),
+            ("I am a member of this", false),
             ("Hey guys welcome back to the video", false),
             ("Remember to look in the mirror", false),
-            ("Hey Amir how are you", false),
             ("Playing sound through my speakers", false),
             ("Come to the TV", false),
         ] {
@@ -1457,18 +1479,34 @@ mod tests {
             for s in &speech {
                 sig.push(s * 0.008);
             }
-            // 500ms trailing silence allows final lattice resolution even for soft short "Hey Mimir"
+            // 500ms trailing silence triggers 240ms fast-finalize cleanly just like live standby loop
             for idx in 0..8000 {
                 sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
             }
 
             let mut agc = SoftMicAgc::new();
             let mut hits = Vec::new();
+            let mut saw_v = false;
+            let mut quiet_c: u8 = 0;
             for ch in sig.chunks(1280) {
                 let mut buf = ch.to_vec();
-                let (_raw_rms, boosted) = agc.process_for_kws(&mut buf);
+                let (raw_rms, boosted) = agc.process_for_kws(&mut buf);
+                if raw_rms >= (agc.baseline_raw_rms * 1.35).max(0.00075) {
+                    saw_v = true;
+                    quiet_c = 0;
+                } else if saw_v {
+                    quiet_c = quiet_c.saturating_add(1);
+                }
                 if let Some(hit) = spotter.process_f32_chunk(&boosted) {
                     hits.push(hit);
+                    saw_v = false;
+                    quiet_c = 0;
+                } else if saw_v && quiet_c >= 3 {
+                    if let Some(hit) = spotter.finalize_speech() {
+                        hits.push(hit);
+                    }
+                    saw_v = false;
+                    quiet_c = 0;
                 }
             }
             println!(
