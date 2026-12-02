@@ -404,15 +404,8 @@ impl SoftMicAgc {
                 .max(0.0030);
         }
 
-        // Soft noise-floor gate: keep quiet room static low so Vosk word boundaries stay sharp
-        let is_voice_band = raw_rms >= (self.baseline_raw_rms * 1.25).max(0.00075)
-            || chunk_peak >= (self.baseline_raw_rms * 3.0);
-        let target_gain = if is_voice_band {
-            (0.58 / self.peak_env).clamp(1.0, 65.0)
-        } else {
-            ((0.58 / self.peak_env) * 0.35).clamp(1.0, 22.0)
-        };
-        let alpha_g = if target_gain > self.smooth_gain { 0.60 } else { 0.40 };
+        let target_gain = (0.58 / self.peak_env).clamp(1.0, 68.0);
+        let alpha_g = if target_gain > self.smooth_gain { 0.55 } else { 0.45 };
         self.smooth_gain = (1.0 - alpha_g) * self.smooth_gain + alpha_g * target_gain;
 
         let g = self.smooth_gain;

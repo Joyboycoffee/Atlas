@@ -87,9 +87,9 @@ impl VoskWakeSpotter {
             return Err(format!("vosk_model_new failed for {}", model_dir.display()));
         }
 
-        // Strict grammar: ONLY triggers on "Hey" + wake word ("Hey Mimir/Memeir/Meemir" -> "hey me/may mere/mirror"), plus distractor traps + [unk]
+        // Strict grammar: supports short "Hey Mimir/Mi-mir/Mih-mir/Mim-ir/Mim-mur" and long "Hey Mee-meer/May-mere" without standalone dead-ends, plus distractors + [unk]
         let grm = CString::new(
-            r#"["hey me mere", "hey me mirror", "hey may mere", "hey may mirror", "hey", "me", "may", "mere", "mirror", "amir", "premier", "hello", "alright", "memory", "remember", "mimic", "maybe", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "there", "what", "like", "know", "think", "good", "first", "welcome", "to", "the", "look", "in", "[unk]"]"#,
+            r#"["hey mi mere", "hey mi mirror", "hey mi meer", "hey my mere", "hey my mirror", "hey my meer", "hey me mere", "hey me mirror", "hey me meer", "hey may mere", "hey may mirror", "hey may meer", "hey miller", "hey mira", "hey member", "hey remember", "hey amir", "hey my friend", "hey wait", "hey guys", "hey look", "hey what", "hey there", "hey", "i", "am", "remember", "mirror", "amir", "premier", "hello", "alright", "mimic", "maybe", "this", "is", "yes", "yeah", "okay", "guys", "just", "have", "please", "thanks", "there", "what", "like", "know", "think", "good", "first", "welcome", "to", "the", "look", "in", "friend", "wait", "a", "minute", "of", "how", "are", "you", "[unk]"]"#,
         )
         .unwrap();
         let rec = unsafe { fn_rec_new_grm(model, 16000.0, grm.as_ptr()) };
@@ -143,7 +143,12 @@ impl VoskWakeSpotter {
             };
 
             let is_wake_triple = |w0: &str, w1: &str, w2: &str| -> bool {
-                w0 == "hey" && (w1 == "me" || w1 == "may") && (w2 == "mere" || w2 == "mirror")
+                w0 == "hey"
+                    && matches!(w1, "mi" | "my" | "me" | "may")
+                    && matches!(w2, "mere" | "mirror" | "meer")
+            };
+            let is_wake_fused = |w0: &str, w1: &str| -> bool {
+                w0 == "hey" && matches!(w1, "miller" | "mira" | "member")
             };
 
             if done != 0 {
@@ -154,10 +159,25 @@ impl VoskWakeSpotter {
                             let w0 = arr[i]["word"].as_str().unwrap_or("");
                             let w1 = arr[i + 1]["word"].as_str().unwrap_or("");
                             let w2 = arr[i + 2]["word"].as_str().unwrap_or("");
+                            let c0 = arr[i]["conf"].as_f64().unwrap_or(0.0);
                             let c1 = arr[i + 1]["conf"].as_f64().unwrap_or(0.0);
                             let c2 = arr[i + 2]["conf"].as_f64().unwrap_or(0.0);
-                            if is_wake_triple(w0, w1, w2) && c1 >= 0.22 && c2 >= 0.35 {
+                            if is_wake_triple(w0, w1, w2) && c0 >= 0.35 && c1 >= 0.22 && c2 >= 0.35 {
                                 let has_trailing = arr.len() > i + 3;
+                                (self.fn_reset)(self.rec);
+                                return Some(WakeHit {
+                                    tag: "HeyMimir".to_string(),
+                                    has_trailing_speech: has_trailing,
+                                });
+                            }
+                        }
+                        if i + 1 < arr.len() {
+                            let w0 = arr[i]["word"].as_str().unwrap_or("");
+                            let w1 = arr[i + 1]["word"].as_str().unwrap_or("");
+                            let c0 = arr[i]["conf"].as_f64().unwrap_or(0.0);
+                            let c1 = arr[i + 1]["conf"].as_f64().unwrap_or(0.0);
+                            if is_wake_fused(w0, w1) && c0 >= 0.50 && c1 >= 0.55 {
+                                let has_trailing = arr.len() > i + 2;
                                 (self.fn_reset)(self.rec);
                                 return Some(WakeHit {
                                     tag: "HeyMimir".to_string(),
@@ -173,8 +193,18 @@ impl VoskWakeSpotter {
                     .find(|&i| words.len() >= 3 && is_wake_triple(words[i], words[i + 1], words[i + 2]))
                 {
                     let has_trailing = words.len() > i + 3;
+                    self.partial_streak = 0;
+                    (self.fn_reset)(self.rec);
+                    return Some(WakeHit {
+                        tag: "HeyMimir".to_string(),
+                        has_trailing_speech: has_trailing,
+                    });
+                } else if let Some(i) = (0..=words.len().saturating_sub(2))
+                    .find(|&i| words.len() >= 2 && is_wake_fused(words[i], words[i + 1]))
+                {
+                    let has_trailing = words.len() > i + 2;
                     self.partial_streak = self.partial_streak.saturating_add(1);
-                    if has_trailing || self.partial_streak >= 2 {
+                    if self.partial_streak >= 2 {
                         self.partial_streak = 0;
                         (self.fn_reset)(self.rec);
                         return Some(WakeHit {

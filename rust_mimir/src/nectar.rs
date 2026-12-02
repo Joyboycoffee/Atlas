@@ -585,6 +585,76 @@ fn adb_first_serial() -> Option<String> {
     None
 }
 
+fn adb_battery_reading() -> Option<(i64, String, String)> {
+    let adb = adb_exe_path()?;
+    let serial = adb_first_serial()?;
+    let bo = Command::new(&adb)
+        .args(["-s", &serial, "shell", "dumpsys", "battery"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&bo.stdout);
+    let mut level = None;
+    let mut ac = false;
+    let mut usb = false;
+    let mut wireless = false;
+    let mut status = 0i64;
+    for line in s.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("level:") {
+            level = v.trim().parse::<i64>().ok();
+        } else if let Some(v) = t.strip_prefix("AC powered:") {
+            ac = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = t.strip_prefix("USB powered:") {
+            usb = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = t.strip_prefix("Wireless powered:") {
+            wireless = v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = t.strip_prefix("status:") {
+            status = v.trim().parse::<i64>().unwrap_or(0);
+        }
+    }
+    let pct = level?;
+    let charger = if ac {
+        "ac".to_string()
+    } else if usb {
+        "usb".to_string()
+    } else if wireless {
+        "wireless".to_string()
+    } else {
+        String::new()
+    };
+    let state = if status == 5 {
+        "full".to_string()
+    } else if ac || usb || wireless || status == 2 {
+        "charging".to_string()
+    } else {
+        "not_charging".to_string()
+    };
+    Some((pct, state, charger))
+}
+
+/// Live phone battery priority: Wireless/USB ADB (instant mV/% when attached) -> NectarLink battery field (if present) -> Home Assistant Companion sensors over LAN.
+pub fn live_phone_battery() -> Option<(i64, String, String)> {
+    if let Some(b) = adb_battery_reading() {
+        return Some(b);
+    }
+    if let Some(cfg) = load_nectar_config() {
+        if let Ok(v) = nectar_get_loopback(&cfg, "/v1/devices") {
+            if let Some(d) = v["devices"].as_array().and_then(|a| a.first()) {
+                let pct = d["battery"].as_i64()
+                    .or_else(|| d["battery_percent"].as_i64())
+                    .or_else(|| d["battery_level"].as_i64());
+                if let Some(p) = pct {
+                    let chg = d["charging"].as_bool().unwrap_or(false);
+                    let st = if chg { "charging" } else { "not_charging" };
+                    return Some((p, st.to_string(), String::new()));
+                }
+            }
+        }
+    }
+    crate::ha::fetch_phone_battery_from_env()
+}
+
 fn adb_phone_stats() -> Option<String> {
     let adb = adb_exe_path()?;
     let serial = adb_first_serial()?;
@@ -859,7 +929,7 @@ fn phone_full_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
             })
         });
 
-    let ha_bat = crate::ha::fetch_phone_battery_from_env();
+    let ha_bat = live_phone_battery();
     match (conn, ha_bat) {
         (Some(online), Some((pct, state, charger))) => {
             let st_desc = if state.eq_ignore_ascii_case("charging") {
@@ -948,7 +1018,7 @@ fn phone_status_sentence(cfg: &NectarApiConfig) -> String {
         Err(e) => return format!("I could not reach your phone right now: {}", e),
     }
 
-    if let Some((pct, state, charger)) = crate::ha::fetch_phone_battery_from_env() {
+    if let Some((pct, state, charger)) = live_phone_battery() {
         let chg = if state.eq_ignore_ascii_case("charging") {
             if charger.is_empty() || charger == "none" {
                 " and charging".to_string()

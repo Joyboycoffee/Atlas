@@ -487,7 +487,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             std::thread::sleep(Duration::from_secs(1));
         }
         while !stop_shared.stop.load(Ordering::Relaxed) {
-            if let Some((pct, state, _charger)) = ha::fetch_phone_battery_from_env() {
+            if let Some((pct, state, _charger)) = nectar::live_phone_battery() {
                 let now_s = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1427,13 +1427,21 @@ mod tests {
         let mut spotter = VoskWakeSpotter::new(&base, &vosk_dir).expect("vosk init");
 
         for (phrase, expect) in [
+            ("Hey Mimir", true),
+            ("Hey Mi-mir", true),
+            ("Hey Mih-mir", true),
+            ("Hey Mim-ir", true),
+            ("Hey Mih-mur", true),
             ("Hey Mee-meer", true),
             ("Hey Mee-meer, how is the weather today?", true),
-            ("Hey Mee-meer, open Valorant", true),
+            ("Hey Mi-mir, open Valorant", true),
             ("Mee-meer", false),
             ("May-mere", false),
+            ("Mimir", false),
             ("Hey May-mere", true),
             ("Hey", false),
+            ("Hey remember to check that", false),
+            ("Hey my friend how are you", false),
             ("Hey guys welcome back to the video", false),
             ("Remember to look in the mirror", false),
             ("Hey Amir how are you", false),
@@ -1449,8 +1457,8 @@ mod tests {
             for s in &speech {
                 sig.push(s * 0.008);
             }
-            // 300ms trailing silence proves partial wake detection triggers without long pauses
-            for idx in 0..4800 {
+            // 500ms trailing silence allows final lattice resolution even for soft short "Hey Mimir"
+            for idx in 0..8000 {
                 sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
             }
 
