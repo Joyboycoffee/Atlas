@@ -24,5 +24,6 @@ mimir_reminders.json
 mimir_calendar.json
 mimir_profile.json
 ha_devices_cache.txt
+calendars/
 __pycache__/
 *.pyc
