@@ -695,7 +695,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     .take(30)
                     .map(|(_, r)| *r)
                     .fold(0.0f32, f32::max);
-                if max_rms < (agc.baseline_raw_rms * 1.35).max(0.0010) {
+                if max_rms < (agc.baseline_raw_rms * 1.35).max(0.00045) {
                     log_line(
                         base,
                         &format!(

@@ -21,46 +21,84 @@ fn shared_tts_agent() -> &'static ureq::Agent {
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-pub fn build_soft_pip() -> Vec<f32> {
-    let sr = 44100usize;
-    let n = (sr as f32 * 0.045) as usize;
-    let mut pcm = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = i as f32 / sr as f32;
-        let env = if i < 160 {
-            i as f32 / 160.0
-        } else if i > n.saturating_sub(350) {
-            ((n - i) as f32 / 350.0).max(0.0)
+fn add_crystal_note(
+    buf: &mut [f32],
+    sr: usize,
+    start_s: f32,
+    freq: f32,
+    amp: f32,
+    decay_s: f32,
+) {
+    let start_idx = (start_s * sr as f32) as usize;
+    let total = buf.len();
+    let attack_samples = (0.016 * sr as f32).max(1.0); // 16ms silky fade-in eliminates any click
+    for i in start_idx..total {
+        let dt = (i - start_idx) as f32 / sr as f32;
+        let k = (i - start_idx) as f32;
+        let atk = if k < attack_samples {
+            let u = k / attack_samples;
+            (u * std::f32::consts::FRAC_PI_2).sin().powi(2)
         } else {
             1.0
         };
-        pcm.push((2.0 * std::f32::consts::PI * 740.0 * t).sin() * 0.16 * env);
+        let env = atk * (-dt / decay_s).exp();
+        if env < 0.0005 && k >= attack_samples {
+            break;
+        }
+        // Warm Gemini-Live-like crystalline shimmer: fundamental + soft octave + subtle fifth & detune
+        let w = 2.0 * std::f32::consts::PI * freq * dt;
+        let wave = 0.72 * w.sin()
+            + 0.16 * (2.0 * w).sin()
+            + 0.07 * (1.5 * w).sin()
+            + 0.05 * (w * 1.003).sin();
+        buf[i] += wave * amp * env;
+    }
+}
+
+/// Soothing ascending Gemini-Live-style listening chime (D5 -> A5 crystalline bloom).
+pub fn build_gemini_listen_chime() -> Vec<f32> {
+    let sr = 44100usize;
+    let total = (sr as f32 * 0.34) as usize;
+    let mut pcm = vec![0.0f32; total];
+    add_crystal_note(&mut pcm, sr, 0.000, 587.33, 0.36, 0.13); // D5 warm bloom
+    add_crystal_note(&mut pcm, sr, 0.078, 880.00, 0.44, 0.19); // A5 luminous fifth resolve
+    let peak = pcm.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    if peak > 1e-4 {
+        let s = 0.46 / peak;
+        for x in &mut pcm {
+            *x *= s;
+        }
     }
     pcm
 }
 
-pub fn build_chime_samples(f1: f32, f2: f32) -> Vec<f32> {
+/// Matching calming descending chime when listening finishes (A5 -> E5 soft resolve).
+pub fn build_gemini_done_chime() -> Vec<f32> {
     let sr = 44100usize;
-    let n1 = (sr as f32 * 0.060) as usize;
-    let n2 = (sr as f32 * 0.085) as usize;
-    let total = n1 + n2;
-    let mut pcm = Vec::with_capacity(total);
-    for i in 0..total {
-        let (t, f, seg_len, seg_idx) = if i < n1 {
-            (i as f32 / sr as f32, f1, n1, i)
-        } else {
-            ((i - n1) as f32 / sr as f32, f2, n2, i - n1)
-        };
-        let env = if seg_idx < 180 {
-            seg_idx as f32 / 180.0
-        } else if seg_idx > seg_len.saturating_sub(500) {
-            ((seg_len - seg_idx) as f32 / 500.0).max(0.0)
-        } else {
-            1.0
-        };
-        pcm.push((2.0 * std::f32::consts::PI * f * t).sin() * 0.60 * env);
+    let total = (sr as f32 * 0.30) as usize;
+    let mut pcm = vec![0.0f32; total];
+    add_crystal_note(&mut pcm, sr, 0.000, 880.00, 0.34, 0.11); // A5
+    add_crystal_note(&mut pcm, sr, 0.075, 659.25, 0.40, 0.17); // E5 gentle settle
+    let peak = pcm.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    if peak > 1e-4 {
+        let s = 0.40 / peak;
+        for x in &mut pcm {
+            *x *= s;
+        }
     }
     pcm
+}
+
+pub fn build_soft_pip() -> Vec<f32> {
+    build_gemini_listen_chime()
+}
+
+pub fn build_chime_samples(f1: f32, f2: f32) -> Vec<f32> {
+    if f1 < f2 {
+        build_gemini_listen_chime()
+    } else {
+        build_gemini_done_chime()
+    }
 }
 
 #[repr(C)]
@@ -310,9 +348,9 @@ impl SoftMicAgc {
     pub fn new() -> Self {
         Self {
             dc: 0.0,
-            peak_env: 0.015,
-            smooth_gain: 8.0,
-            baseline_raw_rms: 0.0006,
+            peak_env: 0.008,
+            smooth_gain: 18.0,
+            baseline_raw_rms: 0.0004,
         }
     }
 
@@ -337,21 +375,21 @@ impl SoftMicAgc {
         let raw_rms = (sum_sq / raw_clean.len() as f32).sqrt();
 
         // Track ambient baseline ONLY on quiet background chunks
-        if raw_rms < (self.baseline_raw_rms * 1.8).max(0.0022) {
-            self.baseline_raw_rms = (0.985 * self.baseline_raw_rms + 0.015 * raw_rms).clamp(0.0002, 0.0045);
+        if raw_rms < (self.baseline_raw_rms * 1.8).max(0.0018) {
+            self.baseline_raw_rms = (0.985 * self.baseline_raw_rms + 0.015 * raw_rms).clamp(0.00018, 0.0045);
         }
 
         if chunk_peak > self.peak_env {
-            self.peak_env = 0.55 * self.peak_env + 0.45 * chunk_peak;
+            self.peak_env = 0.50 * self.peak_env + 0.50 * chunk_peak;
         } else {
-            self.peak_env = (0.985 * self.peak_env).max(self.baseline_raw_rms * 3.5).max(0.004);
+            self.peak_env = (0.93 * self.peak_env).max(self.baseline_raw_rms * 2.5).max(0.0018);
         }
 
-        let target_gain = (0.38 / self.peak_env).clamp(1.0, 36.0);
-        self.smooth_gain = 0.55 * self.smooth_gain + 0.45 * target_gain;
+        let target_gain = (0.52 / self.peak_env).clamp(1.0, 85.0);
+        self.smooth_gain = 0.45 * self.smooth_gain + 0.55 * target_gain;
 
         let g = self.smooth_gain;
-        let boosted = raw_clean.iter().map(|&x| (x * g).clamp(-0.98, 0.98)).collect();
+        let boosted = raw_clean.iter().map(|&x| (x * g).clamp(-0.95, 0.95)).collect();
         (raw_rms, boosted)
     }
 }
@@ -513,7 +551,7 @@ pub fn record_command_raw_opts(
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
     let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 12);
     let silence_limit = 9usize; // 9 * 80ms = 0.72s trailing silence feels crisp while allowing brief pauses
-    let speech_thresh = (agc.baseline_raw_rms * 1.50).max(0.00085);
+    let speech_thresh = (agc.baseline_raw_rms * 1.45).max(0.00055);
 
     while Instant::now() < hard_deadline {
         if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {

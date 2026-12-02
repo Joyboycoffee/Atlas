@@ -205,10 +205,12 @@ impl VoskWakeSpotter {
                 }
             }
             (self.fn_reset)(self.offline_rec);
-            let pcm: Vec<i16> = samples
+            let mut pcm: Vec<i16> = samples
                 .iter()
                 .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16)
                 .collect();
+            // Pad 300ms trailing silence so Kaldi final lattice finishes decoding the last word
+            pcm.resize(pcm.len() + 4800, 0);
             for chunk in pcm.chunks(4000) {
                 (self.fn_accept_s)(self.offline_rec, chunk.as_ptr(), chunk.len() as c_int);
             }
