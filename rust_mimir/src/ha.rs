@@ -252,8 +252,8 @@ impl HaClient {
         let Ok(cals) = r.into_json::<Vec<Value>>() else {
             return Vec::new();
         };
-        let start = format!("{}T00:00:00+05:30", target_ymd);
-        let end = format!("{}T23:59:59+05:30", target_ymd);
+        let start = format!("{}T00:00:00%2B05:30", target_ymd);
+        let end = format!("{}T23:59:59%2B05:30", target_ymd);
         let mut out = Vec::new();
         for c in cals {
             let Some(eid) = c["entity_id"].as_str() else { continue };
@@ -273,16 +273,10 @@ impl HaClient {
                         }
                         let st = ev["start"]["dateTime"]
                             .as_str()
+                            .or_else(|| ev["start"]["date"].as_str())
                             .or_else(|| ev["start"].as_str())
                             .unwrap_or("");
-                        let tm = if let Some(tpos) = st.find('T') {
-                            let tp = &st[tpos + 1..];
-                            let hh = tp.get(0..2).and_then(|x| x.parse::<u32>().ok());
-                            let mm = tp.get(3..5).and_then(|x| x.parse::<u32>().ok());
-                            hh.zip(mm).map(|(h, m)| format_clock_12h(h, m))
-                        } else {
-                            None
-                        };
+                        let tm = parse_ha_event_time_ist(st);
                         out.push((tm, summary));
                     }
                 }
@@ -307,31 +301,31 @@ impl HaClient {
         let Ok(cals) = r.into_json::<Vec<Value>>() else {
             return false;
         };
-        let Some(eid) = cals.first().and_then(|c| c["entity_id"].as_str()) else {
+        let Some(eid) = pick_writable_calendar_id(&cals) else {
             return false;
         };
         let payload = if let Some((hh, mm)) = time_hh_mm {
-            let end_m_total = (hh * 60 + mm + 30).min(23 * 60 + 59);
-            let eh = end_m_total / 60;
-            let em = end_m_total % 60;
+            let (end_ymd, eh, em) = add_minutes_ymd_hm(date_ymd, hh, mm, 30)
+                .unwrap_or_else(|| (date_ymd.to_string(), hh, mm));
             json!({
                 "entity_id": eid,
                 "summary": title,
                 "start_date_time": format!("{} {:02}:{:02}:00", date_ymd, hh, mm),
-                "end_date_time": format!("{} {:02}:{:02}:00", date_ymd, eh, em),
+                "end_date_time": format!("{} {:02}:{:02}:00", end_ymd, eh, em),
             })
         } else {
+            let end_ymd = add_days_ymd(date_ymd, 1).unwrap_or_else(|| date_ymd.to_string());
             json!({
                 "entity_id": eid,
                 "summary": title,
                 "start_date": date_ymd,
-                "end_date": date_ymd,
+                "end_date": end_ymd,
             })
         };
         self.agent
             .post(&format!("{}/api/services/calendar/create_event", self.url))
             .set("Authorization", &format!("Bearer {}", self.token))
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(4))
             .send_json(payload)
             .map(|res| res.status() < 300)
             .unwrap_or(false)
@@ -508,4 +502,105 @@ pub fn fetch_phone_battery_from_env() -> Option<(i64, String, String)> {
     let state = get_state("sensor.gourav_s_phone_battery_state").unwrap_or_else(|| "unknown".into());
     let charger = get_state("sensor.gourav_s_phone_charger_type").unwrap_or_default();
     Some((lvl, state, charger))
+}
+
+fn pick_writable_calendar_id(cals: &[Value]) -> Option<&str> {
+    let is_readonly_or_system = |eid: &str| {
+        let low = eid.to_ascii_lowercase();
+        low.contains("birthday")
+            || low.contains("holiday")
+            || low.contains("working_location")
+            || low.contains("contacts")
+            || low.contains("tasks")
+    };
+    cals.iter()
+        .filter_map(|c| c["entity_id"].as_str())
+        .find(|eid| !is_readonly_or_system(eid))
+        .or_else(|| cals.first().and_then(|c| c["entity_id"].as_str()))
+}
+
+fn parse_ymd(ymd: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = ymd.trim().split('-');
+    let y = parts.next()?.parse::<i64>().ok()?;
+    let m = parts.next()?.parse::<i64>().ok()?;
+    let d = parts.next()?.parse::<i64>().ok()?;
+    Some((y, m, d))
+}
+
+fn add_days_ymd(ymd: &str, delta_days: i64) -> Option<String> {
+    let (y, m, d) = parse_ymd(ymd)?;
+    let (ny, nm, nd) = civil_from_days(days_from_civil(y, m, d) + delta_days);
+    Some(format!("{:04}-{:02}-{:02}", ny, nm, nd))
+}
+
+fn add_minutes_ymd_hm(ymd: &str, hh: u32, mm: u32, add_mins: i64) -> Option<(String, u32, u32)> {
+    let (y, m, d) = parse_ymd(ymd)?;
+    let total_mins = days_from_civil(y, m, d) * 1440 + (hh as i64) * 60 + (mm as i64) + add_mins;
+    let new_days = total_mins.div_euclid(1440);
+    let rem_mins = total_mins.rem_euclid(1440);
+    let (ny, nm, nd) = civil_from_days(new_days);
+    Some((
+        format!("{:04}-{:02}-{:02}", ny, nm, nd),
+        (rem_mins / 60) as u32,
+        (rem_mins % 60) as u32,
+    ))
+}
+
+fn parse_ha_event_time_ist(st: &str) -> Option<String> {
+    let tpos = st.find('T')?;
+    let tp = &st[tpos + 1..];
+    let hh = tp.get(0..2).and_then(|x| x.parse::<i64>().ok())?;
+    let mm = tp.get(3..5).and_then(|x| x.parse::<i64>().ok())?;
+    let rest = tp.get(5..).unwrap_or("");
+    let tz_off_mins = if rest.ends_with('Z') {
+        Some(0)
+    } else if let Some(sign_pos) = rest.find(['+', '-']) {
+        let sign = if &rest[sign_pos..sign_pos + 1] == "-" { -1 } else { 1 };
+        let tz = &rest[sign_pos + 1..];
+        let oh = tz.get(0..2).and_then(|x| x.parse::<i64>().ok());
+        let om = tz
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start_matches(':')
+            .get(0..2)
+            .and_then(|x| x.parse::<i64>().ok())
+            .or_else(|| tz.get(3..5).and_then(|x| x.parse::<i64>().ok()));
+        oh.zip(om).map(|(h, m)| sign * (h * 60 + m))
+    } else {
+        None
+    };
+
+    if let Some(off) = tz_off_mins {
+        let ist_mins = (hh * 60 + mm + (330 - off)).rem_euclid(1440);
+        return Some(format_clock_12h((ist_mins / 60) as u32, (ist_mins % 60) as u32));
+    }
+    Some(format_clock_12h(hh as u32, mm as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{add_days_ymd, add_minutes_ymd_hm, parse_ha_event_time_ist, pick_writable_calendar_id};
+    use serde_json::json;
+
+    #[test]
+    fn test_ha_calendar_helpers() {
+        let cals = vec![
+            json!({"entity_id": "calendar.birthdays", "name": "Birthdays"}),
+            json!({"entity_id": "calendar.holidays_in_india", "name": "Holidays in india"}),
+            json!({"entity_id": "calendar.parul", "name": "Parul"}),
+        ];
+        assert_eq!(pick_writable_calendar_id(&cals), Some("calendar.parul"));
+        assert_eq!(add_days_ymd("2026-12-31", 1).as_deref(), Some("2027-01-01"));
+        assert_eq!(
+            add_minutes_ymd_hm("2026-12-03", 23, 45, 30),
+            Some(("2026-12-04".to_string(), 0, 15))
+        );
+        assert_eq!(
+            parse_ha_event_time_ist("2026-12-03T10:00:00Z").as_deref(),
+            Some("3:30 PM")
+        );
+        assert_eq!(
+            parse_ha_event_time_ist("2026-12-03T19:30:00+05:30").as_deref(),
+            Some("7:30 PM")
+        );
+    }
 }
