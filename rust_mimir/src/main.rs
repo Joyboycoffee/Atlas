@@ -476,6 +476,35 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     let mut last_tts_end = Instant::now() - Duration::from_secs(60);
     let mut adv_idle_start = Instant::now();
 
+    let (bat_tx, bat_rx) = std::sync::mpsc::sync_channel::<(String, bool)>(8);
+    let stop_shared = shared.clone();
+    std::thread::spawn(move || {
+        let mut mon = nectar::PhoneBatteryMonitor::new();
+        for _ in 0..3 {
+            if stop_shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        while !stop_shared.stop.load(Ordering::Relaxed) {
+            if let Some((pct, state, _charger)) = ha::fetch_phone_battery_from_env() {
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if let Some(alert) = mon.evaluate(pct, &state, now_s) {
+                    let _ = bat_tx.try_send(alert);
+                }
+            }
+            for _ in 0..15 {
+                if stop_shared.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    });
+
     while !shared.stop.load(Ordering::Relaxed) {
         let mic = match open_wasapi_16k() {
             Ok(m) => m,
@@ -579,6 +608,22 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     &ryan_onnx,
                     &format!("Scheduled reminder on your calendar: {}.", ev.title),
                 );
+                drain_mic(&mic.rx, Duration::from_millis(240));
+                last_tts_end = Instant::now();
+                update_status(standby_label());
+            }
+
+            // 1c. Proactive phone battery alerts (< 30% low battery & premature unplug alerts)
+            while let Ok((bat_msg, is_unplug)) = bat_rx.try_recv() {
+                log_line(base, &format!("Phone battery alert (unplug={}): {}", is_unplug, bat_msg));
+                if !is_unplug {
+                    let _ = std::thread::spawn(|| {
+                        let _ = nectar::notify_phone("Phone battery below 30%");
+                    });
+                }
+                let _ = play_f32_wasapi(&soft_pip, 44100);
+                update_status("speaking");
+                let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &bat_msg);
                 drain_mic(&mic.rx, Duration::from_millis(240));
                 last_tts_end = Instant::now();
                 update_status(standby_label());
@@ -724,12 +769,12 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             } else {
                 match mic.rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(raw_chunk) => {
-                        let mut boosted_in = raw_chunk.clone();
+                        let mut boosted_in = raw_chunk;
                         let (raw_rms, boosted) = agc.process_for_kws(&mut boosted_in);
                         if pre_buf.len() >= 30 {
                             pre_buf.pop_front();
                         }
-                        pre_buf.push_back((raw_chunk, raw_rms));
+                        pre_buf.push_back((boosted_in, raw_rms));
                         if let Some(hit) = spotter.process_f32_chunk(&boosted) {
                             wake_hit = Some(hit);
                         }
@@ -753,7 +798,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     .take(30)
                     .map(|(_, r)| *r)
                     .fold(0.0f32, f32::max);
-                if max_rms < (agc.baseline_raw_rms * 1.35).max(0.00045) {
+                if max_rms < (agc.baseline_raw_rms * 1.40).max(0.00075) {
                     log_line(
                         base,
                         &format!(

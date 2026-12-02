@@ -1373,3 +1373,139 @@ pub fn nectar_health_summary() -> Value {
         None => json!({"configured": false, "api_reachable": false}),
     }
 }
+
+/// Tracks phone battery & charger transitions to announce low-battery & premature-unplug alerts with varied lines.
+pub struct PhoneBatteryMonitor {
+    last_charging: Option<bool>,
+    last_low_alert_secs: Option<u64>,
+    last_low_alert_pct: Option<i64>,
+    last_unplug_alert_secs: Option<u64>,
+    low_idx: usize,
+    unplug_idx: usize,
+}
+
+impl PhoneBatteryMonitor {
+    pub fn new() -> Self {
+        Self {
+            last_charging: None,
+            last_low_alert_secs: None,
+            last_low_alert_pct: None,
+            last_unplug_alert_secs: None,
+            low_idx: 0,
+            unplug_idx: 0,
+        }
+    }
+
+    /// Evaluates `(pct, state_str)` at `now_secs`; returns `Some((spoken_msg, is_unplug_event))`.
+    pub fn evaluate(&mut self, pct: i64, state_str: &str, now_secs: u64) -> Option<(String, bool)> {
+        let is_charging = state_str.eq_ignore_ascii_case("charging")
+            || state_str.eq_ignore_ascii_case("full");
+        let was_charging = self.last_charging;
+        self.last_charging = Some(is_charging);
+
+        if is_charging {
+            self.last_low_alert_secs = None;
+            self.last_low_alert_pct = None;
+            return None;
+        }
+
+        if pct >= 30 {
+            self.last_low_alert_secs = None;
+            self.last_low_alert_pct = None;
+            return None;
+        }
+
+        // Case 1: Just unplugged while still under 30%!
+        if was_charging == Some(true) {
+            let cooldown_ok = self
+                .last_unplug_alert_secs
+                .map_or(true, |t| now_secs.saturating_sub(t) >= 90);
+            if cooldown_ok {
+                self.last_unplug_alert_secs = Some(now_secs);
+                self.last_low_alert_secs = Some(now_secs);
+                self.last_low_alert_pct = Some(pct);
+                let line = self.next_unplug_line(pct);
+                return Some((line, true));
+            }
+        }
+
+        // Case 2: Under 30% and not charging
+        let elapsed = self
+            .last_low_alert_secs
+            .map(|t| now_secs.saturating_sub(t))
+            .unwrap_or(u64::MAX);
+        let dropped_enough = self
+            .last_low_alert_pct
+            .map_or(false, |prev| pct <= prev - 5);
+        let repeat_interval = if pct <= 15 { 600 } else { 1200 };
+
+        if self.last_low_alert_secs.is_none() || dropped_enough || elapsed >= repeat_interval {
+            self.last_low_alert_secs = Some(now_secs);
+            self.last_low_alert_pct = Some(pct);
+            let line = self.next_low_line(pct);
+            return Some((line, false));
+        }
+
+        None
+    }
+
+    fn next_unplug_line(&mut self, pct: i64) -> String {
+        let variants = [
+            format!("Where are you taking your phone, sir? It is only at {} percent and not charged enough yet.", pct),
+            format!("Hold on, brother — you just unplugged your phone at {} percent. Give it a bit more juice before heading off!", pct),
+            format!("Easy there, lad! Your phone only reached {} percent before you pulled the charger. Best plug it back in soon.", pct),
+            format!("Aye, taking your phone at {} percent? It is nowhere near charged enough yet, sir.", pct),
+            format!("Mind your battery, brother — you disconnected your phone at {} percent, and it still needs a proper charge.", pct),
+            format!("Not so fast, sir — your phone is still only at {} percent after unplugging. Don't let it run dry!", pct),
+        ];
+        let msg = variants[self.unplug_idx % variants.len()].clone();
+        self.unplug_idx = self.unplug_idx.wrapping_add(1);
+        msg
+    }
+
+    fn next_low_line(&mut self, pct: i64) -> String {
+        let variants = [
+            format!("Heads up, brother — your phone battery is low at {} percent and not charging. Might want to plug it in.", pct),
+            format!("Just a heads up, sir: your phone is down to {} percent battery without a charger.", pct),
+            format!("Your phone is running low at {} percent, lad. Better hook it up to power soon.", pct),
+            format!("Aye, keep an eye on your phone — it is sitting at {} percent and still unplugged.", pct),
+            format!("Friendly reminder from Mimir: your phone battery dipped to {} percent and could use a charge.", pct),
+            format!("Your phone is down to {} percent juice, brother. Don't let it die on you.", pct),
+            format!("Notice, sir: your phone has only {} percent battery left and is off the charger.", pct),
+            format!("Time for a top-up soon — your phone battery is down to {} percent.", pct),
+        ];
+        let msg = variants[self.low_idx % variants.len()].clone();
+        self.low_idx = self.low_idx.wrapping_add(1);
+        msg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PhoneBatteryMonitor;
+
+    #[test]
+    fn test_phone_battery_monitor_low_and_unplug_varied() {
+        let mut mon = PhoneBatteryMonitor::new();
+        assert!(mon.evaluate(45, "not_charging", 100).is_none());
+
+        let (m1, u1) = mon.evaluate(28, "not_charging", 200).expect("first <30% alert");
+        assert!(!u1 && m1.contains("28"));
+        assert!(mon.evaluate(26, "not_charging", 230).is_none());
+
+        let (m2, u2) = mon.evaluate(22, "not_charging", 260).expect(">=5% drop triggers second varied alert");
+        assert!(!u2 && m2.contains("22"));
+        assert_ne!(m1, m2);
+
+        // Plug in, then unplug while still < 30%
+        assert!(mon.evaluate(23, "charging", 300).is_none());
+        let (mu1, iu1) = mon.evaluate(23, "not_charging", 400).expect("unplug <30% alert");
+        assert!(iu1 && mu1.contains("23"));
+
+        // Re-plug and unplug again > 90s later -> different line
+        assert!(mon.evaluate(24, "charging", 450).is_none());
+        let (mu2, iu2) = mon.evaluate(24, "not_charging", 520).expect("second unplug <30% varied alert");
+        assert!(iu2 && mu2.contains("24"));
+        assert_ne!(mu1, mu2);
+    }
+}

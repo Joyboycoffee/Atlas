@@ -336,9 +336,14 @@ pub fn speak_piper_ryan(piper_exe: &str, model_onnx: &str, text: &str) -> Result
     play_f32_wasapi(&mono, 22050)
 }
 
-/// Remove DC offset, measure raw RMS, and produce AGC-boosted samples for wake-word spotting.
+const MIMIR_MIC_BOOST: f32 = 2.0;
+const HPF_ALPHA_16K: f32 = 0.961; // ~100 Hz high-pass at 16 kHz to strip fan/desk rumble
+
+/// Strip sub-100Hz rumble, apply 2x clean software boost (only inside Mimir), and produce crisp AGC audio for KWS.
 pub struct SoftMicAgc {
-    dc: f32,
+    hpf_init: bool,
+    hpf_prev_in: f32,
+    hpf_prev_out: f32,
     peak_env: f32,
     smooth_gain: f32,
     pub baseline_raw_rms: f32,
@@ -347,46 +352,68 @@ pub struct SoftMicAgc {
 impl SoftMicAgc {
     pub fn new() -> Self {
         Self {
-            dc: 0.0,
-            peak_env: 0.008,
+            hpf_init: false,
+            hpf_prev_in: 0.0,
+            hpf_prev_out: 0.0,
+            peak_env: 0.012,
             smooth_gain: 18.0,
-            baseline_raw_rms: 0.0004,
+            baseline_raw_rms: 0.0006,
         }
     }
 
-    /// Strips DC in-place on `raw_clean`, updates ambient noise floor, returns `(raw_rms, boosted_for_kws)`.
+    /// Filters <100Hz noise and applies 2x Mimir-only boost in-place on `raw_clean`, returning `(boosted_rms, agc_for_kws)`.
     pub fn process_for_kws(&mut self, raw_clean: &mut [f32]) -> (f32, Vec<f32>) {
         if raw_clean.is_empty() {
             return (0.0, Vec::new());
         }
-        let mean: f32 = raw_clean.iter().sum::<f32>() / raw_clean.len() as f32;
-        self.dc = 0.92 * self.dc + 0.08 * mean;
+        if !self.hpf_init {
+            self.hpf_prev_in = raw_clean[0];
+            self.hpf_prev_out = 0.0;
+            self.hpf_init = true;
+        }
 
         let mut chunk_peak = 0.0f32;
         let mut sum_sq = 0.0f32;
         for x in raw_clean.iter_mut() {
-            *x -= self.dc;
-            let a = x.abs();
+            let hp = HPF_ALPHA_16K * (self.hpf_prev_out + *x - self.hpf_prev_in);
+            self.hpf_prev_in = *x;
+            self.hpf_prev_out = hp;
+
+            let clean_2x = (hp * MIMIR_MIC_BOOST).clamp(-0.98, 0.98);
+            *x = clean_2x;
+
+            let a = clean_2x.abs();
             if a > chunk_peak {
                 chunk_peak = a;
             }
-            sum_sq += (*x) * (*x);
+            sum_sq += clean_2x * clean_2x;
         }
         let raw_rms = (sum_sq / raw_clean.len() as f32).sqrt();
 
         // Track ambient baseline ONLY on quiet background chunks
-        if raw_rms < (self.baseline_raw_rms * 1.8).max(0.0018) {
-            self.baseline_raw_rms = (0.985 * self.baseline_raw_rms + 0.015 * raw_rms).clamp(0.00018, 0.0045);
+        if raw_rms < (self.baseline_raw_rms * 1.75).max(0.0028) {
+            self.baseline_raw_rms =
+                (0.985 * self.baseline_raw_rms + 0.015 * raw_rms).clamp(0.00025, 0.0085);
         }
 
         if chunk_peak > self.peak_env {
-            self.peak_env = 0.50 * self.peak_env + 0.50 * chunk_peak;
+            self.peak_env = 0.35 * self.peak_env + 0.65 * chunk_peak;
         } else {
-            self.peak_env = (0.93 * self.peak_env).max(self.baseline_raw_rms * 2.5).max(0.0018);
+            self.peak_env = (0.92 * self.peak_env)
+                .max(self.baseline_raw_rms * 2.5)
+                .max(0.0030);
         }
 
-        let target_gain = (0.52 / self.peak_env).clamp(1.0, 85.0);
-        self.smooth_gain = 0.45 * self.smooth_gain + 0.55 * target_gain;
+        // Soft noise-floor gate: keep quiet room static low so Vosk word boundaries stay sharp
+        let is_voice_band = raw_rms >= (self.baseline_raw_rms * 1.25).max(0.00075)
+            || chunk_peak >= (self.baseline_raw_rms * 3.0);
+        let target_gain = if is_voice_band {
+            (0.58 / self.peak_env).clamp(1.0, 65.0)
+        } else {
+            ((0.58 / self.peak_env) * 0.35).clamp(1.0, 22.0)
+        };
+        let alpha_g = if target_gain > self.smooth_gain { 0.60 } else { 0.40 };
+        self.smooth_gain = (1.0 - alpha_g) * self.smooth_gain + alpha_g * target_gain;
 
         let g = self.smooth_gain;
         let boosted = raw_clean.iter().map(|&x| (x * g).clamp(-0.95, 0.95)).collect();
@@ -551,7 +578,7 @@ pub fn record_command_raw_opts(
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
     let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 14);
     let silence_limit = 25usize; // 25 * 80ms = 2.00s trailing silence guarantees >= 2s listening persistence
-    let speech_thresh = (agc.baseline_raw_rms * 1.45).max(0.00055);
+    let speech_thresh = (agc.baseline_raw_rms * 1.40).max(0.00080);
 
     while Instant::now() < hard_deadline {
         if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {
@@ -610,4 +637,31 @@ pub fn record_command_raw_opts(
         }
     }
     Some(recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SoftMicAgc;
+
+    #[test]
+    fn test_soft_mic_2x_boost_and_hpf() {
+        let mut agc = SoftMicAgc::new();
+        // Low-frequency DC + 30Hz rumble should be heavily attenuated
+        let mut rumble: Vec<f32> = (0..1280)
+            .map(|i| 0.02 + 0.01 * (2.0 * std::f32::consts::PI * 30.0 * i as f32 / 16000.0).sin())
+            .collect();
+        let (r_rumble, _) = agc.process_for_kws(&mut rumble);
+
+        // Clean 1000Hz voice-band tone should be ~2x boosted
+        let mut agc2 = SoftMicAgc::new();
+        let mut tone: Vec<f32> = (0..1280)
+            .map(|i| 0.01 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 16000.0).sin())
+            .collect();
+        let in_rms = (tone.iter().map(|x| x * x).sum::<f32>() / tone.len() as f32).sqrt();
+        let (r_tone, boosted) = agc2.process_for_kws(&mut tone);
+        assert!(r_tone > in_rms * 1.80, "Expected ~2x clean boost: in={}, out={}", in_rms, r_tone);
+        assert!(r_tone > r_rumble * 1.2, "Expected HPF attenuation on rumble vs 1kHz tone");
+        let b_peak = boosted.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(b_peak > 0.25 && b_peak <= 0.95);
+    }
 }
