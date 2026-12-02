@@ -1417,6 +1417,16 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
 
     let padded = format!(" {} ", norm);
 
+    // Phone-targeted requests route to NectarLink / Phone handler rather than PC
+    if padded.contains(" on my phone ")
+        || padded.contains(" on the phone ")
+        || padded.contains(" on phone ")
+        || padded.contains(" my phone ")
+        || padded.contains(" mobile ")
+    {
+        return None;
+    }
+
     // 1. Compound: Open Spotify & Resume / Play
     // e.g. "can you open spotify and resume playing", "open spotify and play", "launch spotify and play music"
     if padded.contains(" spotify ") && (padded.contains(" resume ") || padded.contains(" play ") || padded.contains(" playing ")) {

@@ -7,9 +7,14 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const NECTAR_AGENT_EXE: &str = r"C:\Program Files\Nectarlink\nectarlink-agent.exe";
 
 const SQLITE_OPEN_READONLY: c_int = 1;
 const SQLITE_ROW: c_int = 100;
@@ -524,6 +529,313 @@ fn collect_local_notifications(cfg: Option<&NectarApiConfig>) -> Vec<LocalNotifi
     items
 }
 
+fn nectar_agent_do(action: &str, args: Option<Value>) -> Result<Value, String> {
+    if !Path::new(NECTAR_AGENT_EXE).exists() {
+        return Err("NectarLink agent CLI not found.".into());
+    }
+    let mut cmd = Command::new(NECTAR_AGENT_EXE);
+    cmd.args(["do", action, "--agent", "mimir"]);
+    if let Some(a) = args {
+        cmd.args(["--args", &a.to_string()]);
+    }
+    let out = cmd
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed launching nectarlink-agent: {}", e))?;
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let v: Value = serde_json::from_str(&raw).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err.is_empty() { raw.clone() } else { err }
+    })?;
+    if v["ok"].as_bool() == Some(true) {
+        return Ok(v["result"].clone());
+    }
+    let code = v["error"]["code"].as_str().unwrap_or("ERROR");
+    let msg = v["error"]["message"].as_str().unwrap_or("Unknown NectarLink error");
+    Err(format!("{}: {}", code, msg))
+}
+
+fn adb_exe_path() -> Option<PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(local).join(r"Android\Sdk\platform-tools\adb.exe");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    Some(PathBuf::from("adb"))
+}
+
+fn adb_first_serial() -> Option<String> {
+    let adb = adb_exe_path()?;
+    let out = Command::new(adb)
+        .args(["devices"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    for line in txt.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 && parts[1] == "device" {
+            return Some(parts[0].to_string());
+        }
+    }
+    None
+}
+
+fn adb_phone_stats() -> Option<String> {
+    let adb = adb_exe_path()?;
+    let serial = adb_first_serial()?;
+    let bat_out = Command::new(&adb)
+        .args(["-s", &serial, "shell", "dumpsys", "battery"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok();
+    let mem_out = Command::new(&adb)
+        .args(["-s", &serial, "shell", "cat", "/proc/meminfo"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok();
+    let mut notes = Vec::new();
+    if let Some(bo) = bat_out {
+        let s = String::from_utf8_lossy(&bo.stdout);
+        let mut level = None;
+        let mut temp_c = None;
+        for line in s.lines() {
+            let t = line.trim();
+            if let Some(val) = t.strip_prefix("level:") {
+                level = val.trim().parse::<i64>().ok();
+            } else if let Some(val) = t.strip_prefix("temperature:") {
+                temp_c = val.trim().parse::<f64>().ok().map(|v| v / 10.0);
+            }
+        }
+        if let Some(lv) = level {
+            if let Some(tc) = temp_c {
+                notes.push(format!("ADB battery {} percent at {:.1} degrees Celsius", lv, tc));
+            } else {
+                notes.push(format!("ADB battery {} percent", lv));
+            }
+        }
+    }
+    if let Some(mo) = mem_out {
+        let s = String::from_utf8_lossy(&mo.stdout);
+        let mut total_kb = 0f64;
+        let mut avail_kb = 0f64;
+        for line in s.lines() {
+            if line.starts_with("MemTotal:") {
+                total_kb = line.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            } else if line.starts_with("MemAvailable:") {
+                avail_kb = line.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            }
+        }
+        if total_kb > 0.0 {
+            let used_gb = (total_kb - avail_kb) / 1048576.0;
+            let total_gb = total_kb / 1048576.0;
+            notes.push(format!("phone RAM {:.1} of {:.1} gigabytes used", used_gb, total_gb));
+        }
+    }
+    if notes.is_empty() { None } else { Some(notes.join(", ")) }
+}
+
+fn known_android_package(app_low: &str) -> Option<&'static str> {
+    match app_low {
+        "youtube" | "yt" => Some("com.google.android.youtube"),
+        "youtube music" | "yt music" => Some("com.google.android.apps.youtube.music"),
+        "spotify" => Some("com.spotify.music"),
+        "whatsapp" => Some("com.whatsapp"),
+        "instagram" | "insta" => Some("com.instagram.android"),
+        "maps" | "google maps" => Some("com.google.android.apps.maps"),
+        "gmail" => Some("com.google.android.gm"),
+        "telegram" => Some("org.telegram.messenger"),
+        "discord" => Some("com.discord"),
+        "chrome" | "browser" => Some("com.android.chrome"),
+        "settings" => Some("com.android.settings"),
+        "camera" => Some("com.android.camera"),
+        "clock" => Some("com.android.deskclock"),
+        "calculator" | "calc" => Some("com.miui.calculator"),
+        "phone" | "dialer" => Some("com.google.android.dialer"),
+        "messages" | "sms" => Some("com.google.android.apps.messaging"),
+        "netflix" => Some("com.netflix.mediaclient"),
+        "reddit" => Some("com.reddit.frontpage"),
+        "twitter" | "x" => Some("com.twitter.android"),
+        "amazon" => Some("in.amazon.mShop.android.shopping"),
+        _ => None,
+    }
+}
+
+fn known_android_app_url(app_low: &str) -> Option<String> {
+    if app_low.starts_with("http://") || app_low.starts_with("https://") {
+        return Some(app_low.to_string());
+    }
+    if app_low.contains('.') && !app_low.contains(' ') {
+        return Some(format!("https://{}", app_low));
+    }
+    let u = match app_low {
+        "youtube" | "yt" => "https://www.youtube.com",
+        "youtube music" | "yt music" => "https://music.youtube.com",
+        "spotify" => "https://open.spotify.com",
+        "whatsapp" => "https://wa.me",
+        "instagram" | "insta" => "https://www.instagram.com",
+        "maps" | "google maps" => "https://maps.google.com",
+        "gmail" | "mail" => "https://mail.google.com",
+        "telegram" => "https://t.me",
+        "discord" => "https://discord.com/app",
+        "reddit" => "https://www.reddit.com",
+        "twitter" | "x" => "https://x.com",
+        "netflix" => "https://www.netflix.com",
+        "amazon" => "https://www.amazon.in",
+        "github" => "https://github.com",
+        "chrome" | "google" | "browser" => "https://www.google.com",
+        _ => return None,
+    };
+    Some(u.to_string())
+}
+
+fn adb_open_app(target: &str) -> Result<String, String> {
+    let adb = adb_exe_path().ok_or_else(|| "adb not found".to_string())?;
+    let serial = adb_first_serial().ok_or_else(|| "no adb device".to_string())?;
+    let low = target.trim().to_ascii_lowercase();
+    let mut pkg = known_android_package(&low).map(|s| s.to_string());
+    if pkg.is_none() {
+        if let Ok(out) = Command::new(&adb)
+            .args(["-s", &serial, "shell", "pm", "list", "packages"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let needle = low.replace(' ', "");
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(p) = line.trim().strip_prefix("package:") {
+                    if p.to_ascii_lowercase().contains(&needle) {
+                        pkg = Some(p.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let package = pkg.ok_or_else(|| format!("Package for '{}' not found on phone via ADB", target))?;
+    let out = Command::new(&adb)
+        .args(["-s", &serial, "shell", "monkey", "-p", &package, "-c", "android.intent.category.LAUNCHER", "1"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(format!("Opening {} on your phone via ADB.", target))
+    } else {
+        Err(format!("Failed launching {} via ADB", target))
+    }
+}
+
+fn open_phone_app(target: &str) -> String {
+    let low = target.trim().to_ascii_lowercase();
+    if low == "mirror" || low == "phone screen" || low == "screen" || low == "phone" {
+        return match nectar_agent_do("mirror.open", None) {
+            Ok(_) => "Opening your phone screen mirror on your PC via Nectar Link.".into(),
+            Err(e) if e.starts_with("UNAUTHENTICATED:") => {
+                "Add an AI agent named mimir in NectarLink under Settings > AI agents so I can open your phone screen.".into()
+            }
+            Err(e) if e.contains("CONFIRM") => {
+                "Please approve mirroring your phone in the NectarLink window.".into()
+            }
+            Err(e) => format!("Could not open phone screen via Nectar Link: {}", e),
+        };
+    }
+
+    if let Ok(msg) = adb_open_app(target) {
+        return msg;
+    }
+
+    if let Some(url) = known_android_app_url(&low) {
+        return match nectar_agent_do("link.open", Some(json!({"url": url}))) {
+            Ok(_) => format!("Sent {} to open on your phone via Nectar Link.", target),
+            Err(e) if e.starts_with("UNAUTHENTICATED:") => {
+                format!(
+                    "To let Mimir open {} on your phone via Nectar Link, open NectarLink, go to Settings > AI agents, and add an agent named mimir.",
+                    target
+                )
+            }
+            Err(e) if e.contains("CONFIRM_DENIED") => {
+                "Okay, you declined opening that on your phone in NectarLink.".into()
+            }
+            Err(e) if e.contains("CONFIRM") => {
+                format!("Check the NectarLink window to approve opening {} on your phone.", target)
+            }
+            Err(e) if e.contains("SCOPE_DENIED") || e.contains("READ_ONLY") || e.contains("AGENT_ACCESS_OFF") => {
+                "NectarLink blocked opening links for mimir; please allow link access under Settings > AI agents in NectarLink.".into()
+            }
+            Err(e) => format!("Nectar Link could not open {} on your phone: {}", target, e),
+        };
+    }
+
+    match nectar_agent_do("mirror.apps", None) {
+        Err(e) if e.starts_with("UNAUTHENTICATED:") => {
+            format!("Add an AI agent named mimir in NectarLink under Settings > AI agents, or connect your phone via Wireless ADB to launch {} directly.", target)
+        }
+        Err(e) if e.contains("UNSUPPORTED") => {
+            format!("Your phone does not support launching arbitrary local apps like {} over Nectar Link app-streaming yet; I can open web-linked apps like YouTube, Spotify, WhatsApp, Instagram, Maps, or Chrome via Nectar Link, or any app if Wireless ADB is connected.", target)
+        }
+        Ok(v) => format!("Phone apps available: {}", v),
+        Err(e) => format!("Could not open {} on your phone: {}", target, e),
+    }
+}
+
+fn pc_stats_sentence() -> String {
+    let st = crate::pc::get_telemetry_snapshot(true, "", "");
+    let cpu = st["cpu_usage"].as_i64().unwrap_or(0);
+    let ram_pct = st["ram_usage"].as_i64().unwrap_or(0);
+    let ram_used = st["ram_used_gb"].as_f64().unwrap_or(0.0);
+    let ram_tot = st["ram_total_gb"].as_f64().unwrap_or(0.0);
+    let gpu_u = st["gpu_usage"].as_i64().unwrap_or(0);
+    let gpu_t = st["gpu_temp_c"].as_f64().unwrap_or(0.0);
+    let gpu_w = st["gpu_power_w"].as_f64().unwrap_or(0.0);
+    let up = st["uptime"].as_str().unwrap_or("unknown");
+    format!(
+        "On your PC, CPU is at {} percent, memory is {} percent with {:.1} of {:.1} gigabytes used, GPU is {} percent at {:.0} degrees Celsius and {:.0} watts, uptime is {}.",
+        cpu, ram_pct, ram_used, ram_tot, gpu_u, gpu_t, gpu_w, up
+    )
+}
+
+fn phone_full_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
+    let mut parts = Vec::new();
+    if let Some(c) = cfg {
+        parts.push(phone_status_sentence(c));
+    }
+    if let Ok(settings) = nectar_agent_do("phone.settings", None) {
+        let vol = settings["volume"].as_i64();
+        let bri = settings["brightness"].as_i64();
+        let ringer = settings["ringer"].as_str().unwrap_or("normal");
+        let wifi = settings["wifi"].as_bool().unwrap_or(false);
+        let bt = settings["bluetooth"].as_bool().unwrap_or(false);
+        let dnd = settings["dnd"].as_bool().unwrap_or(false);
+        let mut s_parts = Vec::new();
+        if let Some(v) = vol { s_parts.push(format!("volume {} percent", v)); }
+        if let Some(b) = bri { s_parts.push(format!("brightness {} percent", b)); }
+        s_parts.push(format!("ringer {}", ringer));
+        s_parts.push(if wifi { "Wi-Fi on".into() } else { "Wi-Fi off".into() });
+        s_parts.push(if bt { "Bluetooth on".into() } else { "Bluetooth off".into() });
+        if dnd { s_parts.push("Do Not Disturb on".into()); }
+        parts.push(format!("Phone settings: {}.", s_parts.join(", ")));
+    } else if let Err(e) = nectar_agent_do("devices.list", None) {
+        if e.starts_with("UNAUTHENTICATED:") {
+            parts.push("Add an AI agent named mimir in NectarLink under Settings > AI agents for detailed phone quick settings like volume, brightness, Wi-Fi, and Bluetooth.".into());
+        }
+    }
+    if let Some(adb_info) = adb_phone_stats() {
+        parts.push(format!("Detailed ADB stats: {}.", adb_info));
+    }
+    if parts.is_empty() {
+        "I could not retrieve phone stats right now via Nectar Link or ADB.".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn all_device_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
+    format!("{} {}", pc_stats_sentence(), phone_full_stats_sentence(cfg))
+}
+
 fn phone_status_sentence(cfg: &NectarApiConfig) -> String {
     match nectar_get_loopback(cfg, "/v1/devices") {
         Ok(v) => {
@@ -590,16 +902,50 @@ pub enum NectarQuery {
     },
     ReadOtp,
     DeviceStatus,
+    PhoneStats,
+    AllDeviceStats,
+    OpenPhoneApp {
+        target: String,
+    },
     ReadClipboard,
 }
 
-/// Detects Nectar Link / phone notification / OTP commands deterministically so they run
-/// 100% locally without sending notification data or OTPs to Groq cloud.
+fn extract_phone_app_target(norm: &str) -> Option<String> {
+    let padded = format!(" {} ", norm);
+    let triggers = [" on my phone", " on the phone", " on phone"];
+    let mut trimmed = norm.to_string();
+    for tr in triggers {
+        if let Some(pos) = trimmed.find(tr) {
+            trimmed = trimmed[..pos].trim().to_string();
+            break;
+        }
+    }
+    for verb in ["open ", "launch ", "start "] {
+        if let Some(pos) = trimmed.find(verb) {
+            let rest = trimmed[pos + verb.len()..].trim();
+            let clean = rest
+                .trim_start_matches("the ")
+                .trim_start_matches("my ")
+                .trim_end_matches(" app")
+                .trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    if padded.contains(" mirror ") || padded.contains(" phone screen ") {
+        return Some("mirror".to_string());
+    }
+    None
+}
+
+/// Detects Nectar Link / phone notification / OTP / device stats / phone app commands deterministically
+/// so they run 100% locally without sending notification data or OTPs to Groq cloud.
 pub fn detect_nectar_intent(text: &str) -> Option<NectarQuery> {
     let cleaned: String = text
         .to_ascii_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() || c == '.' { c } else { ' ' })
         .collect();
     let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if norm.is_empty() {
@@ -619,6 +965,24 @@ pub fn detect_nectar_intent(text: &str) -> Option<NectarQuery> {
 
     if (padded.contains(" nectar") || padded.contains(" phone ")) && padded.contains(" clipboard ") {
         return Some(NectarQuery::ReadClipboard);
+    }
+
+    // Open apps / links / mirror screen on the phone
+    if (padded.contains(" on my phone ") || padded.contains(" on the phone ") || padded.contains(" on phone ") || padded.contains(" mirror my phone ") || padded.contains(" open phone screen "))
+        && (padded.contains(" open ") || padded.contains(" launch ") || padded.contains(" start ") || padded.contains(" mirror "))
+    {
+        if let Some(target) = extract_phone_app_target(&norm) {
+            return Some(NectarQuery::OpenPhoneApp { target });
+        }
+    }
+
+    // All device stats (PC + Phone) vs Phone-specific stats
+    let asks_stats = padded.contains(" stats ") || padded.contains(" status ") || padded.contains(" telemetry ") || padded.contains(" battery ") || padded.contains(" health ");
+    if asks_stats && (padded.contains(" all device") || padded.contains(" all the stats ") || padded.contains(" device stats ") || padded.contains(" stats of the device ") || padded.contains(" stats of my device") || padded.contains(" both devices ")) {
+        return Some(NectarQuery::AllDeviceStats);
+    }
+    if asks_stats && (padded.contains(" phone ") || padded.contains(" mobile ")) {
+        return Some(NectarQuery::PhoneStats);
     }
 
     if padded.contains(" nectar link ") || padded.contains(" nectarlink ") || padded.contains(" phone battery ") || padded.contains(" phone connected ") || padded.contains(" phone online ") {
@@ -654,6 +1018,12 @@ pub fn detect_nectar_intent(text: &str) -> Option<NectarQuery> {
 
 pub fn handle_nectar_query_local(query: NectarQuery) -> (String, bool) {
     let cfg = load_nectar_config();
+    match query {
+        NectarQuery::PhoneStats => return (phone_full_stats_sentence(cfg.as_ref()), false),
+        NectarQuery::AllDeviceStats => return (all_device_stats_sentence(cfg.as_ref()), false),
+        NectarQuery::OpenPhoneApp { target } => return (open_phone_app(&target), false),
+        _ => {}
+    }
     let Some(ref c) = cfg else {
         let notifs = collect_local_notifications(None);
         if notifs.is_empty() {
@@ -667,6 +1037,7 @@ pub fn handle_nectar_query_local(query: NectarQuery) -> (String, bool) {
 
     match query {
         NectarQuery::DeviceStatus => (phone_status_sentence(c), false),
+        NectarQuery::PhoneStats | NectarQuery::AllDeviceStats | NectarQuery::OpenPhoneApp { .. } => unreachable!(),
         NectarQuery::ReadClipboard => match nectar_get_loopback(c, "/v1/clipboard") {
             Ok(cb) => {
                 let txt = cb["text"].as_str().unwrap_or("").trim();
@@ -830,6 +1201,12 @@ pub fn handle_nectar_tool(action: &str, app_filter: Option<&str>) -> (String, bo
     match action.to_ascii_lowercase().as_str() {
         "read_otp" | "otp" => handle_nectar_query_local(NectarQuery::ReadOtp),
         "device_status" | "status" | "devices" => handle_nectar_query_local(NectarQuery::DeviceStatus),
+        "phone_stats" => handle_nectar_query_local(NectarQuery::PhoneStats),
+        "all_stats" | "all_device_stats" | "device_stats" => handle_nectar_query_local(NectarQuery::AllDeviceStats),
+        "open_phone_app" | "open_app_on_phone" => {
+            let tgt = app_filter.unwrap_or("mirror").to_string();
+            handle_nectar_query_local(NectarQuery::OpenPhoneApp { target: tgt })
+        }
         "read_clipboard" | "clipboard" => handle_nectar_query_local(NectarQuery::ReadClipboard),
         "read_pc_notifications" | "windows_notifications" => handle_nectar_query_local(
             NectarQuery::ReadNotifications {

@@ -534,7 +534,7 @@ pub fn is_self_echo(stt_text: &str, last_reply: &str) -> bool {
 
 /// Capture command using RAW RMS against real room baseline, then peak-normalize once at the end.
 pub fn record_command_raw(rx: &mpsc::Receiver<Vec<f32>>, agc: &mut SoftMicAgc) -> Option<Vec<f32>> {
-    record_command_raw_opts(rx, agc, 5, 2, None)
+    record_command_raw_opts(rx, agc, 6, 2, None)
 }
 
 pub fn record_command_raw_opts(
@@ -549,8 +549,8 @@ pub fn record_command_raw_opts(
     let mut speech_chunks = 0usize;
     let mut silence_chunks = 0usize;
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
-    let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 12);
-    let silence_limit = 9usize; // 9 * 80ms = 0.72s trailing silence feels crisp while allowing brief pauses
+    let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 14);
+    let silence_limit = 25usize; // 25 * 80ms = 2.00s trailing silence guarantees >= 2s listening persistence
     let speech_thresh = (agc.baseline_raw_rms * 1.45).max(0.00055);
 
     while Instant::now() < hard_deadline {

@@ -462,15 +462,15 @@ impl MimirBrain {
             "type": "function",
             "function": {
                 "name": "nectar_link",
-                "description": "Read Gourav's Nectar Link notifications, OTP verification codes, paired phone status, synced clipboard, or local Windows notifications 100% locally on this PC. Results stay completely private and never go back to cloud.",
+                "description": "Access Gourav's paired phone and Nectar Link locally on this PC: read notifications/OTPs/clipboard, check full phone stats (battery, Wi-Fi, Bluetooth, brightness, volume) or all device stats (PC + phone), or open apps/links/mirror screen on his phone.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["read_notifications", "read_otp", "device_status", "read_clipboard", "read_pc_notifications"]
+                            "enum": ["read_notifications", "read_otp", "device_status", "phone_stats", "all_stats", "open_phone_app", "read_clipboard", "read_pc_notifications"]
                         },
-                        "app_filter": {"type": "string", "description": "Optional app or sender keyword like 'whatsapp', 'sbi', 'gmail'"}
+                        "app_filter": {"type": "string", "description": "App/sender keyword ('whatsapp', 'sbi', 'gmail') or app/URL to open on the phone ('youtube', 'spotify', 'instagram', 'whatsapp', 'mirror')."}
                     },
                     "required": ["action"]
                 }

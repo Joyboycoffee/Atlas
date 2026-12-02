@@ -1372,7 +1372,7 @@ mod tests {
             let scaled: Vec<f32> = ch.iter().map(|&s| s * 0.005).collect();
             let _ = tx.send(scaled);
         }
-        for _ in 0..16 {
+        for _ in 0..27 {
             let _ = tx.send(vec![0.0004f32; 1280]);
         }
         let rec = record_command_raw(&rx, &mut agc).expect("record_command_raw soft speech");
@@ -1552,6 +1552,21 @@ mod tests {
             Some(nectar::NectarQuery::DeviceStatus)
         );
         assert_eq!(
+            nectar::detect_nectar_intent("Check all device stats"),
+            Some(nectar::NectarQuery::AllDeviceStats)
+        );
+        assert_eq!(
+            nectar::detect_nectar_intent("Check my phone stats"),
+            Some(nectar::NectarQuery::PhoneStats)
+        );
+        assert_eq!(
+            nectar::detect_nectar_intent("Open YouTube on my phone"),
+            Some(nectar::NectarQuery::OpenPhoneApp {
+                target: "youtube".to_string()
+            })
+        );
+        assert_eq!(pc::detect_pc_intent("Open YouTube on my phone"), None);
+        assert_eq!(
             nectar::detect_nectar_intent("Read my Windows notifications"),
             Some(nectar::NectarQuery::ReadNotifications {
                 app_filter: None,
@@ -1607,6 +1622,20 @@ mod tests {
             .expect("offline PC stats failed");
         assert_eq!(isolated_brain.last_backend, "local-offline");
         assert!(r_stats.contains("CPU"));
+
+        let r_all_stats = isolated_brain
+            .ask("Check all device stats")
+            .expect("local all device stats failed");
+        assert_eq!(isolated_brain.last_backend, "local-nectar");
+        assert!(r_all_stats.contains("On your PC") && r_all_stats.contains("Nectar Link"));
+        println!("All device stats -> {}", r_all_stats);
+
+        let r_phone_app = isolated_brain
+            .ask("Open YouTube on my phone")
+            .expect("local phone app launch failed");
+        assert_eq!(isolated_brain.last_backend, "local-nectar");
+        assert!(!r_phone_app.is_empty());
+        println!("Phone app open -> {}", r_phone_app);
 
         let _guard = VOSK_TEST_LOCK.lock().unwrap();
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");
