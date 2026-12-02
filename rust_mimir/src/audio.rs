@@ -6,7 +6,18 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+fn shared_tts_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(500))
+            .timeout(Duration::from_secs(10))
+            .build()
+    })
+}
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -148,13 +159,20 @@ pub fn play_f32_wasapi(mono_pcm: &[f32], src_sr: u32) -> Result<(), String> {
         while (std::ptr::read_volatile(&hdr.dw_flags) & 1) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(15));
         }
-        // Ensure acoustic tail settles before returning to mic capture
-        std::thread::sleep(Duration::from_millis(160));
+        // Brief tail settle before returning to capture
+        std::thread::sleep(Duration::from_millis(40));
         waveOutReset(hwo);
         waveOutUnprepareHeader(hwo, &mut hdr, hdr_sz);
         waveOutClose(hwo);
     }
     Ok(())
+}
+
+/// Fire-and-forget playback on a background thread so chimes never stall speech capture or STT.
+pub fn play_f32_wasapi_async(mono_pcm: Vec<f32>, src_sr: u32) {
+    std::thread::spawn(move || {
+        let _ = play_f32_wasapi(&mono_pcm, src_sr);
+    });
 }
 
 pub fn floats_to_wav16k(samples: &[f32]) -> Vec<u8> {
@@ -225,7 +243,8 @@ pub fn speak_mimir(voice_port: u16, piper_exe: &str, model_onnx: &str, text: &st
     }
     let spoken = format_for_speech(text);
     let url = format!("http://127.0.0.1:{}/tts", voice_port);
-    if let Ok(resp) = ureq::post(&url)
+    if let Ok(resp) = shared_tts_agent()
+        .post(&url)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(10))
         .send_json(serde_json::json!({"text": spoken}))
@@ -477,7 +496,7 @@ pub fn is_self_echo(stt_text: &str, last_reply: &str) -> bool {
 
 /// Capture command using RAW RMS against real room baseline, then peak-normalize once at the end.
 pub fn record_command_raw(rx: &mpsc::Receiver<Vec<f32>>, agc: &mut SoftMicAgc) -> Option<Vec<f32>> {
-    record_command_raw_opts(rx, agc, 6, 2, None)
+    record_command_raw_opts(rx, agc, 5, 2, None)
 }
 
 pub fn record_command_raw_opts(
@@ -493,8 +512,8 @@ pub fn record_command_raw_opts(
     let mut silence_chunks = 0usize;
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
     let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 12);
-    let silence_limit = 14usize; // 14 * 80ms = 1.12s trailing silence allows brief mid-sentence pauses
-    let speech_thresh = (agc.baseline_raw_rms * 1.65).max(0.0010);
+    let silence_limit = 9usize; // 9 * 80ms = 0.72s trailing silence feels crisp while allowing brief pauses
+    let speech_thresh = (agc.baseline_raw_rms * 1.50).max(0.00085);
 
     while Instant::now() < hard_deadline {
         if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {

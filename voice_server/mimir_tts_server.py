@@ -268,7 +268,6 @@ class TtsHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(pcm)))
                 self.end_headers()
                 self.wfile.write(pcm)
-                _trim_working_set()
             except Exception as e:
                 err = json.dumps({"ok": False, "error": str(e)}).encode()
                 self.send_response(500)

@@ -6,15 +6,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub struct HaClient {
     pub url: String,
     pub token: String,
+    agent: ureq::Agent,
     forecast_cache: Option<(Instant, String)>,
+    summary_cache: Option<(Instant, String)>,
+    down_until: Option<Instant>,
 }
 
 impl HaClient {
     pub fn new(url: String, token: String) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(450))
+            .timeout(Duration::from_secs(3))
+            .build();
         Self {
             url: url.trim_end_matches('/').to_string(),
             token,
+            agent,
             forecast_cache: None,
+            summary_cache: None,
+            down_until: None,
         }
     }
 
@@ -37,9 +47,11 @@ impl HaClient {
             }
         }
         let body = json!({"entity_id": "weather.home", "type": "daily"});
-        let resp = ureq::post(&format!("{}/api/services/weather/get_forecasts?return_response", self.url))
+        let resp = self
+            .agent
+            .post(&format!("{}/api/services/weather/get_forecasts?return_response", self.url))
             .set("Authorization", &format!("Bearer {}", self.token))
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(2))
             .send_json(body);
 
         if let Ok(r) = resp {
@@ -75,17 +87,35 @@ impl HaClient {
         if !self.enabled() {
             return String::new();
         }
-        let resp = ureq::get(&format!("{}/api/states", self.url))
+        if let Some(until) = self.down_until {
+            if Instant::now() < until {
+                return String::new();
+            }
+        }
+        if let Some((ts, ref cached)) = self.summary_cache {
+            if ts.elapsed() < Duration::from_secs(15) {
+                return cached.clone();
+            }
+        }
+        let resp = self
+            .agent
+            .get(&format!("{}/api/states", self.url))
             .set("Authorization", &format!("Bearer {}", self.token))
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(2))
             .call();
 
         let list: Vec<Value> = match resp {
-            Ok(r) => match r.into_json() {
-                Ok(v) => v,
-                Err(_) => return String::new(),
-            },
-            Err(_) => return String::new(),
+            Ok(r) => {
+                self.down_until = None;
+                match r.into_json() {
+                    Ok(v) => v,
+                    Err(_) => return String::new(),
+                }
+            }
+            Err(_) => {
+                self.down_until = Some(Instant::now() + Duration::from_secs(45));
+                return String::new();
+            }
         };
         if list.is_empty() {
             return String::new();
@@ -170,7 +200,11 @@ impl HaClient {
             lines.push(format!("Live Home/Server/PC/Power Sensors:\n{}", slines.join("\n")));
         }
 
-        lines.join("\n")
+        let summary = lines.join("\n");
+        if !summary.is_empty() {
+            self.summary_cache = Some((Instant::now(), summary.clone()));
+        }
+        summary
     }
 
     pub fn call_service(&self, domain: &str, service: &str, entity_id: &str, data: Option<&Value>) -> Value {
@@ -184,9 +218,11 @@ impl HaClient {
                 payload.insert(k.clone(), v.clone());
             }
         }
-        let resp = ureq::post(&format!("{}/api/services/{}/{}", self.url, domain, service))
+        let resp = self
+            .agent
+            .post(&format!("{}/api/services/{}/{}", self.url, domain, service))
             .set("Authorization", &format!("Bearer {}", self.token))
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(4))
             .send_json(Value::Object(payload));
         match resp {
             Ok(r) => json!({"ok": r.status() < 300, "status": r.status()}),

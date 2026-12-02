@@ -11,8 +11,18 @@ use crate::nectar::{
 use crate::pc::{detect_pc_intent, execute_pc_action};
 use crate::timer::{parse_timer_intent, TimerIntent, TimerManager};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn shared_groq_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout(Duration::from_secs(12))
+            .build()
+    })
+}
 
 pub fn groq_stt(groq_key: &str, wav_bytes: &[u8]) -> Result<String, String> {
     if groq_key.is_empty() {
@@ -42,7 +52,8 @@ pub fn groq_stt(groq_key: &str, wav_bytes: &[u8]) -> Result<String, String> {
     body.extend_from_slice(wav_bytes);
     body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
 
-    let r = ureq::post("https://api.groq.com/openai/v1/audio/transcriptions")
+    let r = shared_groq_agent()
+        .post("https://api.groq.com/openai/v1/audio/transcriptions")
         .set("Authorization", &format!("Bearer {}", groq_key))
         .set("Content-Type", &format!("multipart/form-data; boundary={}", boundary))
         .timeout(Duration::from_secs(12))
@@ -492,10 +503,11 @@ impl MimirBrain {
             body["tools"] = t.clone();
         }
 
-        let r = ureq::post("https://api.groq.com/openai/v1/chat/completions")
+        let r = shared_groq_agent()
+            .post("https://api.groq.com/openai/v1/chat/completions")
             .set("Content-Type", "application/json")
             .set("Authorization", &format!("Bearer {}", self.groq_key))
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(12))
             .send_json(body)
             .map_err(|e| format!("groq ({}) error: {}", model, e))?;
 

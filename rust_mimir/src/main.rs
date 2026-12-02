@@ -15,8 +15,8 @@ mod vosk;
 
 use audio::{
     build_chime_samples, build_soft_pip, drain_mic, floats_to_wav16k, is_self_echo,
-    open_wasapi_16k, play_f32_wasapi, record_command_raw, record_command_raw_opts,
-    speak_mimir, SoftMicAgc,
+    open_wasapi_16k, play_f32_wasapi, play_f32_wasapi_async, record_command_raw,
+    record_command_raw_opts, speak_mimir, SoftMicAgc,
 };
 #[cfg(test)]
 use brain::strip_wake_prefix;
@@ -591,7 +591,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                         log_line(base, &format!("TTS error: {}", e));
                                     }
                                     // Flush acoustic reverb + speaker ring-out so Mimir never hears himself
-                                    let drain_ms = if brain.last_reply_sensitive { 680 } else { 480 };
+                                    let drain_ms = if brain.last_reply_sensitive { 380 } else { 240 };
                                     drain_mic(&mic.rx, Duration::from_millis(drain_ms));
                                     last_tts_reply = reply;
                                     last_tts_end = Instant::now();
@@ -668,7 +668,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     Ok(raw_chunk) => {
                         let mut boosted_in = raw_chunk.clone();
                         let (raw_rms, boosted) = agc.process_for_kws(&mut boosted_in);
-                        if pre_buf.len() >= 52 {
+                        if pre_buf.len() >= 30 {
                             pre_buf.pop_front();
                         }
                         pre_buf.push_back((raw_chunk, raw_rms));
@@ -719,12 +719,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
             update_status("listening command");
             let samples_opt = if wake_hit.as_ref().map_or(false, |h| h.has_trailing_speech) {
+                play_f32_wasapi_async(soft_pip.clone(), 44100);
                 let mut combined: Vec<f32> = pre_buf
                     .iter()
                     .flat_map(|(c, _)| c.iter().copied())
                     .collect();
                 if let Some(tail) = record_command_raw(&mic.rx, &mut agc) {
-                    if tail.len() > 2560 {
+                    if tail.len() >= 1280 {
                         combined.extend_from_slice(&tail);
                     }
                 }
@@ -734,17 +735,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     None
                 }
             } else {
-                if let Err(e) = play_f32_wasapi(&wake_chime, 44100) {
-                    log_line(base, &format!("Wake chime playback error: {}", e));
-                }
-                drain_mic(&mic.rx, Duration::from_millis(120));
+                // Non-blocking crisp pip + immediate capture (no 400ms dead window clipping first words)
+                play_f32_wasapi_async(soft_pip.clone(), 44100);
                 record_command_raw(&mic.rx, &mut agc)
             };
 
             if let Some(samples) = samples_opt {
-                if let Err(e) = play_f32_wasapi(&done_chime, 44100) {
-                    log_line(base, &format!("Done chime playback error: {}", e));
-                }
+                play_f32_wasapi_async(done_chime.clone(), 44100);
                 update_status("thinking");
                 let t0 = Instant::now();
                 let stt_res = if priv_on {
@@ -776,7 +773,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
                                         log_line(base, &format!("TTS error: {}", e));
                                     }
-                                    let drain_ms = if brain.last_reply_sensitive { 680 } else { 480 };
+                                    let drain_ms = if brain.last_reply_sensitive { 380 } else { 240 };
                                     drain_mic(&mic.rx, Duration::from_millis(drain_ms));
                                     last_tts_reply = reply;
                                     last_tts_end = Instant::now();
@@ -1468,9 +1465,24 @@ mod tests {
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");
         let env = load_env(&base.join(".env"));
         let mut ha = HaClient::new(env["HA_URL"].clone(), env["HA_TOKEN"].clone());
+        let t_ha = Instant::now();
         let summary = ha.get_summary();
-        assert!(summary.contains("Next sunrise"), "Missing sunrise");
-        assert!(summary.contains("Daily weather forecast"), "Missing forecast");
+        let ha_dt = t_ha.elapsed();
+        assert!(
+            ha_dt < Duration::from_secs(4),
+            "HA summary check took too long ({:?}) — connect timeout regression",
+            ha_dt
+        );
+        if !summary.is_empty() {
+            assert!(summary.contains("Next sunrise"), "Missing sunrise");
+            assert!(summary.contains("Daily weather forecast"), "Missing forecast");
+        } else {
+            println!("HP HA server offline during test (failed fast in {:?})", ha_dt);
+            // Second call must hit negative cache in <5ms
+            let t_cached = Instant::now();
+            assert!(ha.get_summary().is_empty());
+            assert!(t_cached.elapsed() < Duration::from_millis(20));
+        }
 
         let mut brain = MimirBrain::new(env["GROQ_API_KEY"].clone(), ha);
         let ans_host = brain
