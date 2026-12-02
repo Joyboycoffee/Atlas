@@ -728,18 +728,58 @@ fn adb_open_app(target: &str) -> Result<String, String> {
     }
 }
 
+fn find_mirror_app<'a>(apps_res: &'a Value, target_low: &str) -> Option<(&'a str, &'a str)> {
+    let arr = apps_res["apps"].as_array()?;
+    let norm_t = target_low.trim();
+    if norm_t.is_empty() {
+        return None;
+    }
+    for app in arr {
+        let name = app["name"].as_str().unwrap_or("");
+        let pkg = app["package"].as_str().unwrap_or("");
+        if name.eq_ignore_ascii_case(norm_t) && !pkg.is_empty() {
+            return Some((name, pkg));
+        }
+    }
+    for app in arr {
+        let name = app["name"].as_str().unwrap_or("");
+        let pkg = app["package"].as_str().unwrap_or("");
+        if !pkg.is_empty()
+            && (name.to_ascii_lowercase().contains(norm_t)
+                || norm_t.contains(&name.to_ascii_lowercase()))
+        {
+            return Some((name, pkg));
+        }
+    }
+    None
+}
+
+fn format_nectar_error_for_user(action_desc: &str, err: &str) -> String {
+    if err.starts_with("UNAUTHENTICATED:") {
+        format!(
+            "Add an AI agent named mimir in NectarLink under Settings > AI agents so I can {}.",
+            action_desc
+        )
+    } else if err.contains("CONFIRM_DENIED") {
+        format!("Okay, you declined {} in NectarLink.", action_desc)
+    } else if err.contains("CONFIRM") {
+        format!("Check the NectarLink window to approve {}.", action_desc)
+    } else if err.contains("SCOPE_DENIED") || err.contains("READ_ONLY") || err.contains("AGENT_ACCESS_OFF") {
+        format!(
+            "NectarLink blocked {} for mimir; only you can change that permission in NectarLink under Settings > AI agents.",
+            action_desc
+        )
+    } else {
+        format!("Could not {} via NectarLink: {}", action_desc, err)
+    }
+}
+
 fn open_phone_app(target: &str) -> String {
     let low = target.trim().to_ascii_lowercase();
     if low == "mirror" || low == "phone screen" || low == "screen" || low == "phone" {
         return match nectar_agent_do("mirror.open", None) {
             Ok(_) => "Opening your phone screen mirror on your PC via Nectar Link.".into(),
-            Err(e) if e.starts_with("UNAUTHENTICATED:") => {
-                "Add an AI agent named mimir in NectarLink under Settings > AI agents so I can open your phone screen.".into()
-            }
-            Err(e) if e.contains("CONFIRM") => {
-                "Please approve mirroring your phone in the NectarLink window.".into()
-            }
-            Err(e) => format!("Could not open phone screen via Nectar Link: {}", e),
+            Err(e) => format_nectar_error_for_user("mirror your phone", &e),
         };
     }
 
@@ -750,34 +790,27 @@ fn open_phone_app(target: &str) -> String {
     if let Some(url) = known_android_app_url(&low) {
         return match nectar_agent_do("link.open", Some(json!({"url": url}))) {
             Ok(_) => format!("Sent {} to open on your phone via Nectar Link.", target),
-            Err(e) if e.starts_with("UNAUTHENTICATED:") => {
-                format!(
-                    "To let Mimir open {} on your phone via Nectar Link, open NectarLink, go to Settings > AI agents, and add an agent named mimir.",
-                    target
-                )
-            }
-            Err(e) if e.contains("CONFIRM_DENIED") => {
-                "Okay, you declined opening that on your phone in NectarLink.".into()
-            }
-            Err(e) if e.contains("CONFIRM") => {
-                format!("Check the NectarLink window to approve opening {} on your phone.", target)
-            }
-            Err(e) if e.contains("SCOPE_DENIED") || e.contains("READ_ONLY") || e.contains("AGENT_ACCESS_OFF") => {
-                "NectarLink blocked opening links for mimir; please allow link access under Settings > AI agents in NectarLink.".into()
-            }
-            Err(e) => format!("Nectar Link could not open {} on your phone: {}", target, e),
+            Err(e) => format_nectar_error_for_user(&format!("opening {} on your phone", target), &e),
         };
     }
 
     match nectar_agent_do("mirror.apps", None) {
-        Err(e) if e.starts_with("UNAUTHENTICATED:") => {
-            format!("Add an AI agent named mimir in NectarLink under Settings > AI agents, or connect your phone via Wireless ADB to launch {} directly.", target)
+        Ok(v) => {
+            if let Some((app_name, pkg)) = find_mirror_app(&v, &low) {
+                return match nectar_agent_do("mirror.open", Some(json!({"app": pkg}))) {
+                    Ok(_) => format!("Opening {} from your phone in Nectar Link.", app_name),
+                    Err(e) => format_nectar_error_for_user(&format!("opening {}", app_name), &e),
+                };
+            }
+            format!("I could not find {} installed on your phone via Nectar Link.", target)
         }
         Err(e) if e.contains("UNSUPPORTED") => {
-            format!("Your phone does not support launching arbitrary local apps like {} over Nectar Link app-streaming yet; I can open web-linked apps like YouTube, Spotify, WhatsApp, Instagram, Maps, or Chrome via Nectar Link, or any app if Wireless ADB is connected.", target)
+            format!(
+                "Your phone does not support launching {} directly over Nectar Link app-streaming yet; I can open web-linked apps like YouTube, Spotify, WhatsApp, Instagram, Maps, or Chrome via Nectar Link, or any app if Wireless ADB is connected.",
+                target
+            )
         }
-        Ok(v) => format!("Phone apps available: {}", v),
-        Err(e) => format!("Could not open {} on your phone: {}", target, e),
+        Err(e) => format_nectar_error_for_user(&format!("listing phone apps for {}", target), &e),
     }
 }
 
@@ -809,13 +842,22 @@ pub fn notify_phone(title: &str) -> Result<(), String> {
 
 fn phone_full_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
     let mut parts = Vec::new();
-    let conn = cfg.and_then(|c| {
-        nectar_get_loopback(c, "/v1/devices").ok().and_then(|v| {
-            v["devices"].as_array().and_then(|a| {
-                a.first().map(|d| d["online"].as_bool().unwrap_or(false))
-            })
+    let conn = nectar_agent_do("devices.list", None)
+        .ok()
+        .and_then(|v| {
+            v["devices"]
+                .as_array()
+                .and_then(|a| a.first().map(|d| d["online"].as_bool().unwrap_or(false)))
         })
-    });
+        .or_else(|| {
+            cfg.and_then(|c| {
+                nectar_get_loopback(c, "/v1/devices").ok().and_then(|v| {
+                    v["devices"].as_array().and_then(|a| {
+                        a.first().map(|d| d["online"].as_bool().unwrap_or(false))
+                    })
+                })
+            })
+        });
 
     let ha_bat = crate::ha::fetch_phone_battery_from_env();
     match (conn, ha_bat) {
