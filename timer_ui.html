@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mimir Timer</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(circle at 50% 35%, #1f1a0d 0%, #0d0d10 70%);
+    color: #f4e69a;
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  .card {
+    text-align: center;
+    padding: 48px 64px;
+    border-radius: 28px;
+    background: rgba(20, 18, 13, 0.9);
+    border: 1px solid rgba(240, 212, 102, 0.35);
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.7), 0 0 60px rgba(240, 212, 102, 0.10);
+    min-width: 380px;
+  }
+  .tag {
+    font-size: 13px;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: #cbb45c;
+    margin-bottom: 12px;
+  }
+  .label {
+    font-size: 22px;
+    font-weight: 600;
+    color: #fff6cf;
+    margin-bottom: 24px;
+  }
+  .digits {
+    font-size: 84px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
+    color: #ffe885;
+    text-shadow: 0 0 28px rgba(255, 224, 102, 0.35);
+    margin-bottom: 24px;
+  }
+  .bar-bg {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    margin-bottom: 24px;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 100%;
+    background: linear-gradient(90deg, #caa33a, #fff2a6);
+    transition: width 0.25s linear;
+  }
+  .controls button {
+    background: rgba(244, 214, 102, 0.14);
+    border: 1px solid rgba(244, 214, 102, 0.45);
+    color: #fff6cf;
+    padding: 10px 22px;
+    border-radius: 12px;
+    font-size: 14px;
+    cursor: pointer;
+    margin: 0 6px;
+  }
+  .controls button:hover { background: rgba(244, 214, 102, 0.28); }
+  .done .digits { color: #ff8e72; text-shadow: 0 0 32px rgba(255, 120, 80, 0.55); }
+</style>
+</head>
+<body>
+  <div class="card" id="card">
+    <div class="tag">Mimir Bifr&ouml;st Timer</div>
+    <div class="label" id="label">Countdown</div>
+    <div class="digits" id="digits">00:00</div>
+    <div class="bar-bg"><div class="bar-fill" id="bar"></div></div>
+    <div class="controls">
+      <button id="toggle">Pause</button>
+      <button id="reset">Restart</button>
+    </div>
+  </div>
+<script>
+  const p = new URLSearchParams(location.search);
+  const totalSecs = Math.max(1, parseInt(p.get("secs") || "300", 10));
+  const labelText = p.get("label") || "Timer";
+  document.getElementById("label").textContent = labelText;
+
+  let remainingMs = totalSecs * 1000;
+  let paused = false;
+  let lastTick = performance.now();
+  let chimed = false;
+
+  const digitsEl = document.getElementById("digits");
+  const barEl = document.getElementById("bar");
+  const cardEl = document.getElementById("card");
+  const toggleBtn = document.getElementById("toggle");
+
+  function fmt(sec) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const pad = n => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  }
+
+  function playChime() {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      [[587.33, 0], [880.0, 0.14], [1174.66, 0.28]].forEach(([f, delay]) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = f;
+        const t = ctx.currentTime + delay;
+        gain.gain.setValueAtTime(0.001, t);
+        gain.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.6);
+      });
+    } catch {}
+  }
+
+  function render() {
+    const sec = Math.max(0, Math.ceil(remainingMs / 1000));
+    const txt = fmt(sec);
+    digitsEl.textContent = txt;
+    document.title = sec > 0 ? `${txt} - ${labelText}` : `Done! - ${labelText}`;
+    barEl.style.width = `${Math.max(0, Math.min(100, (remainingMs / (totalSecs * 1000)) * 100))}%`;
+    if (remainingMs <= 0 && !chimed) {
+      chimed = true;
+      cardEl.classList.add("done");
+      toggleBtn.textContent = "Done";
+      playChime();
+    }
+  }
+
+  setInterval(() => {
+    const now = performance.now();
+    if (!paused && remainingMs > 0) {
+      remainingMs = Math.max(0, remainingMs - (now - lastTick));
+    }
+    lastTick = now;
+    render();
+  }, 150);
+
+  toggleBtn.onclick = () => {
+    if (remainingMs <= 0) return;
+    paused = !paused;
+    toggleBtn.textContent = paused ? "Resume" : "Pause";
+  };
+  document.getElementById("reset").onclick = () => {
+    remainingMs = totalSecs * 1000;
+    paused = false;
+    chimed = false;
+    cardEl.classList.remove("done");
+    toggleBtn.textContent = "Pause";
+    render();
+  };
+  render();
+</script>
+</body>
+</html>

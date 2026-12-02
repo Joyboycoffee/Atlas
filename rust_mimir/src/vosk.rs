@@ -174,7 +174,7 @@ impl VoskWakeSpotter {
                             let c0 = arr[i]["conf"].as_f64().unwrap_or(0.0);
                             let c1 = arr[i + 1]["conf"].as_f64().unwrap_or(0.0);
                             // Standalone "Memeir" / "Meemir" / "Mimir" without "Hey"
-                            if is_wake_pair(w0, w1) && c0 >= 0.35 && c1 >= 0.50 {
+                            if is_wake_pair(w0, w1) && c0 >= 0.22 && c1 >= 0.35 {
                                 let has_trailing = arr.len() > i + 2;
                                 (self.fn_reset)(self.rec);
                                 return Some(WakeHit {

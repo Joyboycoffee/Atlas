@@ -20,5 +20,9 @@ native/
 *.tar.bz2
 *.zip
 mimir_keywords.txt
+mimir_reminders.json
+mimir_calendar.json
+mimir_profile.json
+ha_devices_cache.txt
 __pycache__/
 *.pyc

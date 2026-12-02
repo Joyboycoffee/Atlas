@@ -1,6 +1,7 @@
 //! Home Assistant REST client, IST time/date formatting, and cached forecast builder.
 
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct HaClient {
@@ -9,6 +10,7 @@ pub struct HaClient {
     agent: ureq::Agent,
     forecast_cache: Option<(Instant, String)>,
     summary_cache: Option<(Instant, String)>,
+    cache_path: Option<PathBuf>,
     down_until: Option<Instant>,
 }
 
@@ -24,8 +26,25 @@ impl HaClient {
             agent,
             forecast_cache: None,
             summary_cache: None,
+            cache_path: None,
             down_until: None,
         }
+    }
+
+    pub fn with_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.cache_path = Some(dir.join("ha_devices_cache.txt"));
+        self
+    }
+
+    fn load_disk_cache(&self) -> String {
+        if let Some(ref p) = self.cache_path {
+            if let Ok(s) = std::fs::read_to_string(p) {
+                if !s.trim().is_empty() {
+                    return format!("[Cached Home Assistant snapshot while HP laptop is asleep]\n{}", s);
+                }
+            }
+        }
+        String::new()
     }
 
     pub fn enabled(&self) -> bool {
@@ -89,7 +108,7 @@ impl HaClient {
         }
         if let Some(until) = self.down_until {
             if Instant::now() < until {
-                return String::new();
+                return self.load_disk_cache();
             }
         }
         if let Some((ts, ref cached)) = self.summary_cache {
@@ -109,12 +128,12 @@ impl HaClient {
                 self.down_until = None;
                 match r.into_json() {
                     Ok(v) => v,
-                    Err(_) => return String::new(),
+                    Err(_) => return self.load_disk_cache(),
                 }
             }
             Err(_) => {
                 self.down_until = Some(Instant::now() + Duration::from_secs(45));
-                return String::new();
+                return self.load_disk_cache();
             }
         };
         if list.is_empty() {
@@ -180,12 +199,14 @@ impl HaClient {
             "sensor.laptop_ram_used_total", "sensor.laptop_disk_usage", "sensor.laptop_uptime",
             "binary_sensor.gourav_pc_online", "sensor.gourav_pc_cpu_usage", "sensor.gourav_pc_gpu_temperature",
             "sensor.gourav_pc_gpu_power", "sensor.gourav_pc_power", "sensor.gourav_pc_ram_used_total",
-            "sensor.home_estimated_power_power", "sensor.hp_laptop_server_power", "sensor.lg_55_tv_power",
-            "sensor.silent_fan_power", "sensor.home_total_units_daily", "sensor.home_total_units_monthly",
-            "sensor.home_projected_units_monthly", "sensor.hpsebl_estimated_monthly_bill",
-            "sensor.hpsebl_projected_monthly_bill", "sensor.hpsebl_active_slab_rate",
+            "sensor.gourav_pc_cost_monthly", "sensor.home_estimated_power_power", "sensor.home_estimated_power_energy_daily",
+            "sensor.hp_laptop_server_power", "sensor.lg_55_tv_power", "sensor.lg_55_tv_cost_monthly",
+            "sensor.silent_fan_power", "sensor.silent_fan_cost_monthly", "sensor.home_total_units_daily",
+            "sensor.home_total_units_monthly", "sensor.home_projected_units_monthly",
+            "sensor.hpsebl_estimated_monthly_bill", "sensor.hpsebl_projected_monthly_bill", "sensor.hpsebl_active_slab_rate",
             "sensor.internet_download_speed", "sensor.internet_upload_speed", "sensor.internet_ping",
-            "sensor.gourav_s_phone_battery_level",
+            "sensor.gourav_s_phone_battery_level", "sensor.gourav_s_phone_battery_state", "sensor.gourav_s_phone_charger_type",
+            "device_tracker.gourav_s_phone", "sensor.kuldeep_s_tv_battery_level", "sensor.kuldeep_s_tv_battery_state",
         ];
         let mut slines = Vec::new();
         for sid in wanted {
@@ -203,8 +224,117 @@ impl HaClient {
         let summary = lines.join("\n");
         if !summary.is_empty() {
             self.summary_cache = Some((Instant::now(), summary.clone()));
+            if let Some(ref p) = self.cache_path {
+                let _ = std::fs::write(p, &summary);
+            }
         }
         summary
+    }
+
+    pub fn list_calendar_events_for_date(&self, target_ymd: &str) -> Vec<(Option<String>, String)> {
+        if !self.enabled() {
+            return Vec::new();
+        }
+        if let Some(until) = self.down_until {
+            if Instant::now() < until {
+                return Vec::new();
+            }
+        }
+        let Ok(r) = self
+            .agent
+            .get(&format!("{}/api/calendars", self.url))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .timeout(Duration::from_secs(2))
+            .call()
+        else {
+            return Vec::new();
+        };
+        let Ok(cals) = r.into_json::<Vec<Value>>() else {
+            return Vec::new();
+        };
+        let start = format!("{}T00:00:00+05:30", target_ymd);
+        let end = format!("{}T23:59:59+05:30", target_ymd);
+        let mut out = Vec::new();
+        for c in cals {
+            let Some(eid) = c["entity_id"].as_str() else { continue };
+            let url = format!("{}/api/calendars/{}?start={}&end={}", self.url, eid, start, end);
+            if let Ok(er) = self
+                .agent
+                .get(&url)
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .timeout(Duration::from_secs(2))
+                .call()
+            {
+                if let Ok(evs) = er.into_json::<Vec<Value>>() {
+                    for ev in evs {
+                        let summary = ev["summary"].as_str().unwrap_or("").trim().to_string();
+                        if summary.is_empty() {
+                            continue;
+                        }
+                        let st = ev["start"]["dateTime"]
+                            .as_str()
+                            .or_else(|| ev["start"].as_str())
+                            .unwrap_or("");
+                        let tm = if let Some(tpos) = st.find('T') {
+                            let tp = &st[tpos + 1..];
+                            let hh = tp.get(0..2).and_then(|x| x.parse::<u32>().ok());
+                            let mm = tp.get(3..5).and_then(|x| x.parse::<u32>().ok());
+                            hh.zip(mm).map(|(h, m)| format_clock_12h(h, m))
+                        } else {
+                            None
+                        };
+                        out.push((tm, summary));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn create_calendar_event(&self, title: &str, date_ymd: &str, time_hh_mm: Option<(u32, u32)>) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let Ok(r) = self
+            .agent
+            .get(&format!("{}/api/calendars", self.url))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .timeout(Duration::from_secs(2))
+            .call()
+        else {
+            return false;
+        };
+        let Ok(cals) = r.into_json::<Vec<Value>>() else {
+            return false;
+        };
+        let Some(eid) = cals.first().and_then(|c| c["entity_id"].as_str()) else {
+            return false;
+        };
+        let payload = if let Some((hh, mm)) = time_hh_mm {
+            let end_m_total = (hh * 60 + mm + 30).min(23 * 60 + 59);
+            let eh = end_m_total / 60;
+            let em = end_m_total % 60;
+            json!({
+                "entity_id": eid,
+                "summary": title,
+                "start_date_time": format!("{} {:02}:{:02}:00", date_ymd, hh, mm),
+                "end_date_time": format!("{} {:02}:{:02}:00", date_ymd, eh, em),
+            })
+        } else {
+            json!({
+                "entity_id": eid,
+                "summary": title,
+                "start_date": date_ymd,
+                "end_date": date_ymd,
+            })
+        };
+        self.agent
+            .post(&format!("{}/api/services/calendar/create_event", self.url))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .timeout(Duration::from_secs(3))
+            .send_json(payload)
+            .map(|res| res.status() < 300)
+            .unwrap_or(false)
     }
 
     pub fn call_service(&self, domain: &str, service: &str, entity_id: &str, data: Option<&Value>) -> Value {
@@ -308,4 +438,74 @@ fn format_ist_datetime(unix_utc: i64, with_time: bool) -> String {
         x => x,
     };
     format!("{} {:02} {} {} at {:02}:{:02} {}", dows[dow_idx], da, mos[mo as usize], yr, h12, m, ampm)
+}
+
+pub fn format_clock_12h(hh: u32, mm: u32) -> String {
+    let ampm = if hh >= 12 { "PM" } else { "AM" };
+    let h12 = match hh % 12 {
+        0 => 12,
+        x => x,
+    };
+    format!("{}:{:02} {}", h12, mm, ampm)
+}
+
+pub fn current_ist_ymd() -> String {
+    current_ist_ymd_offset(0)
+}
+
+pub fn current_ist_ymd_offset(day_delta: i64) -> String {
+    let now_utc = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let ist = now_utc + 19800;
+    let days = ist.div_euclid(86400) + day_delta;
+    let (yr, mo, da) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", yr, mo, da)
+}
+
+pub fn next_ist_timestamp_for_hh_mm(hh: u32, mm: u32, tomorrow_forced: bool) -> (i64, u64) {
+    let now_utc = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let ist = now_utc + 19800;
+    let mut days = ist.div_euclid(86400);
+    let sec_today = ist.rem_euclid(86400);
+    let target_sec = (hh as i64) * 3600 + (mm as i64) * 60;
+    if tomorrow_forced || target_sec <= sec_today {
+        days += 1;
+    }
+    let target_ist = days * 86400 + target_sec;
+    let target_utc = target_ist - 19800;
+    let delta_secs = (target_utc - now_utc).max(1) as u64;
+    (target_utc, delta_secs)
+}
+
+/// Fetches phone battery %, charging state, and charger type from Home Assistant companion sensors.
+pub fn fetch_phone_battery_from_env() -> Option<(i64, String, String)> {
+    let env_path = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir\.env");
+    let raw = std::fs::read_to_string(env_path).ok()?;
+    let mut url = String::new();
+    let mut tok = String::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            if k.trim() == "HA_URL" { url = v.trim().trim_end_matches('/').to_string(); }
+            if k.trim() == "HA_TOKEN" { tok = v.trim().to_string(); }
+        }
+    }
+    if url.is_empty() || tok.is_empty() {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(450))
+        .timeout(Duration::from_millis(1200))
+        .build();
+    let get_state = |eid: &str| -> Option<String> {
+        let r = agent
+            .get(&format!("{}/api/states/{}", url, eid))
+            .set("Authorization", &format!("Bearer {}", tok))
+            .call()
+            .ok()?;
+        let v: Value = r.into_json().ok()?;
+        v["state"].as_str().map(|s| s.to_string())
+    };
+    let lvl = get_state("sensor.gourav_s_phone_battery_level")?.parse::<f64>().ok()?.round() as i64;
+    let state = get_state("sensor.gourav_s_phone_battery_state").unwrap_or_else(|| "unknown".into());
+    let charger = get_state("sensor.gourav_s_phone_charger_type").unwrap_or_default();
+    Some((lvl, state, charger))
 }

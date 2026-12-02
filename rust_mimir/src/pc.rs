@@ -1243,8 +1243,85 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             }
             base
         }
+        "create_restore_point" | "make_restore_point" | "restore_point" => {
+            create_windows_restore_point()
+        }
         _ => json!({"ok": false, "error": format!("Unsupported pc_control action '{}'", action)}),
     }
+}
+
+pub fn create_windows_restore_point() -> Value {
+    let ts_full = crate::ha::HaClient::now_ist_string();
+    let desc = if let Some(rest) = tgt_override_clean(&ts_full) {
+        format!("Reminder {}", rest)
+    } else {
+        format!("Reminder {}", ts_full)
+    };
+    let tmp = std::env::temp_dir();
+    let script_path = tmp.join("mimir_create_restore.ps1");
+    let status_path = tmp.join("mimir_create_restore_status.txt");
+    let _ = std::fs::remove_file(&status_path);
+
+    let safe_desc = desc.replace('\'', "''");
+    let safe_status = status_path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\ntry {{\n  Enable-ComputerRestore -Drive 'C:\\' -ErrorAction SilentlyContinue\n  Checkpoint-Computer -Description '{d}' -RestorePointType 'MODIFY_SETTINGS'\n  Set-Content -Path '{s}' -Value 'OK'\n}} catch {{\n  Set-Content -Path '{s}' -Value ('ERR: ' + $_.Exception.Message)\n}}\n",
+        d = safe_desc,
+        s = safe_status
+    );
+    if let Err(e) = std::fs::write(&script_path, &script) {
+        return json!({"ok": false, "error": e.to_string()});
+    }
+
+    let is_admin = run_ps("([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)")
+        .map(|s| s.trim().eq_ignore_ascii_case("True"))
+        .unwrap_or(false);
+
+    let run_res = if is_admin {
+        Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &script_path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .map_err(|e| e.to_string())
+    } else {
+        let elev_cmd = format!(
+            "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'",
+            script_path.to_string_lossy().replace('\'', "''")
+        );
+        run_ps(&elev_cmd).map(|_| true)
+    };
+
+    if let Err(e) = run_res {
+        return json!({"ok": false, "description": desc, "error": format!("Administrator approval needed to create restore point: {}", e)});
+    }
+    let st = std::fs::read_to_string(&status_path).unwrap_or_default();
+    let trimmed = st.trim();
+    if trimmed == "OK" {
+        json!({"ok": true, "action": "create_restore_point", "description": desc})
+    } else {
+        json!({
+            "ok": false,
+            "description": desc,
+            "error": if trimmed.is_empty() { "Restore point creation did not complete or was cancelled." } else { trimmed }
+        })
+    }
+}
+
+fn tgt_override_clean(ts: &str) -> Option<String> {
+    let s = ts.replace(':', "-").trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+pub fn open_brave_timer(base_dir: &Path, secs: u64, label: &str) {
+    let html = base_dir.join("timer_ui.html");
+    let url = if html.exists() {
+        let p_str = html.to_string_lossy().replace('\\', "/");
+        format!("file:///{}?secs={}&label={}", p_str, secs, url_encode(label))
+    } else {
+        format!("https://www.google.com/search?q=timer+{}+seconds", secs)
+    };
+    let _ = execute_pc_action("open_url", Some(&url), None);
 }
 
 pub fn extract_browser_action(norm: &str) -> Option<(String, String)> {
@@ -1582,6 +1659,22 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
     if padded.contains(" lock screen ") || padded.contains(" lock my pc ") || padded.contains(" lock the pc ") {
         let _ = execute_pc_action("lock_screen", None, None);
         return Some("Locking your PC screen now.".to_string());
+    }
+
+    // 6. Windows Restore Point ("make a restore point", "create a restore point")
+    if (padded.contains(" restore point ") || padded.contains(" restorepoint "))
+        && (padded.contains(" make ") || padded.contains(" create ") || padded.contains(" take ") || padded.contains(" set "))
+        && !padded.contains(" schedule")
+        && !padded.contains(" calendar")
+        && !padded.contains(" remind")
+    {
+        let res = execute_pc_action("create_restore_point", None, None);
+        if res["ok"].as_bool() == Some(true) {
+            let desc = res["description"].as_str().unwrap_or("Reminder");
+            return Some(format!("Done, brother — created Windows restore point '{}'.", desc));
+        }
+        let err = res["error"].as_str().unwrap_or("Failed creating restore point.");
+        return Some(format!("I could not create the restore point: {}", err));
     }
 
     None

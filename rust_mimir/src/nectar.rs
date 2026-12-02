@@ -797,11 +797,64 @@ fn pc_stats_sentence() -> String {
     )
 }
 
+/// Pushes a notification straight to the user's phone via NectarLink (best-effort, zero cloud).
+pub fn notify_phone(title: &str) -> Result<(), String> {
+    let clean: String = title.trim().chars().take(190).collect();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let _ = nectar_agent_do("phone.notify", Some(json!({"title": clean})))?;
+    Ok(())
+}
+
 fn phone_full_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
     let mut parts = Vec::new();
-    if let Some(c) = cfg {
-        parts.push(phone_status_sentence(c));
+    let conn = cfg.and_then(|c| {
+        nectar_get_loopback(c, "/v1/devices").ok().and_then(|v| {
+            v["devices"].as_array().and_then(|a| {
+                a.first().map(|d| d["online"].as_bool().unwrap_or(false))
+            })
+        })
+    });
+
+    let ha_bat = crate::ha::fetch_phone_battery_from_env();
+    match (conn, ha_bat) {
+        (Some(online), Some((pct, state, charger))) => {
+            let st_desc = if state.eq_ignore_ascii_case("charging") {
+                if charger.is_empty() || charger == "none" {
+                    "currently charging".to_string()
+                } else {
+                    format!("currently charging on {} power", charger)
+                }
+            } else if state.eq_ignore_ascii_case("full") {
+                "fully charged".to_string()
+            } else {
+                "not charging".to_string()
+            };
+            parts.push(format!(
+                "Your phone is {} and at {} percent battery, {}.",
+                if online { "connected" } else { "offline" },
+                pct,
+                st_desc
+            ));
+        }
+        (None, Some((pct, state, charger))) => {
+            let st_desc = if state.eq_ignore_ascii_case("charging") {
+                if charger.is_empty() { "charging".into() } else { format!("charging on {} power", charger) }
+            } else {
+                "not charging".into()
+            };
+            parts.push(format!("Your phone is at {} percent battery and {}.", pct, st_desc));
+        }
+        (Some(online), None) => {
+            parts.push(format!(
+                "Your phone is {}.",
+                if online { "connected" } else { "currently offline" }
+            ));
+        }
+        (None, None) => {}
     }
+
     if let Ok(settings) = nectar_agent_do("phone.settings", None) {
         let vol = settings["volume"].as_i64();
         let bri = settings["brightness"].as_i64();
@@ -816,17 +869,15 @@ fn phone_full_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
         s_parts.push(if wifi { "Wi-Fi on".into() } else { "Wi-Fi off".into() });
         s_parts.push(if bt { "Bluetooth on".into() } else { "Bluetooth off".into() });
         if dnd { s_parts.push("Do Not Disturb on".into()); }
-        parts.push(format!("Phone settings: {}.", s_parts.join(", ")));
-    } else if let Err(e) = nectar_agent_do("devices.list", None) {
-        if e.starts_with("UNAUTHENTICATED:") {
-            parts.push("Add an AI agent named mimir in NectarLink under Settings > AI agents for detailed phone quick settings like volume, brightness, Wi-Fi, and Bluetooth.".into());
-        }
+        parts.push(format!("Quick settings: {}.", s_parts.join(", ")));
     }
+
     if let Some(adb_info) = adb_phone_stats() {
-        parts.push(format!("Detailed ADB stats: {}.", adb_info));
+        parts.push(format!("{}.", adb_info));
     }
+
     if parts.is_empty() {
-        "I could not retrieve phone stats right now via Nectar Link or ADB.".into()
+        "I could not reach your phone stats right now.".into()
     } else {
         parts.join(" ")
     }
@@ -837,32 +888,45 @@ fn all_device_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
 }
 
 fn phone_status_sentence(cfg: &NectarApiConfig) -> String {
+    let mut online_str = String::new();
     match nectar_get_loopback(cfg, "/v1/devices") {
         Ok(v) => {
             if let Some(arr) = v["devices"].as_array() {
                 if arr.is_empty() {
-                    return "Nectar Link local API is active, with no phone paired right now.".into();
+                    return "No phone is paired with your PC right now.".into();
                 }
-                let mut parts = Vec::new();
-                for d in arr {
-                    let name = d["name"].as_str().unwrap_or("your phone");
-                    let online = d["online"].as_bool().unwrap_or(false);
-                    let bat = d["battery"]
-                        .as_i64()
-                        .or_else(|| d["battery"].as_f64().map(|x| x.round() as i64));
-                    let bat_str = match bat {
-                        Some(b) => format!(" at {} percent battery", b),
-                        None => String::new(),
-                    };
-                    let state_str = if online { "connected" } else { "offline" };
-                    parts.push(format!("{} is {}{}", name, state_str, bat_str));
-                }
-                format!("Nectar Link local API is active. {}.", parts.join(", "))
-            } else {
-                "Nectar Link local API is active.".into()
+                let online = arr.iter().any(|d| d["online"].as_bool().unwrap_or(false));
+                online_str = if online {
+                    "Your phone is connected".into()
+                } else {
+                    "Your phone is currently offline".into()
+                };
             }
         }
-        Err(e) => format!("I could not reach Nectar Link on localhost: {}", e),
+        Err(e) => return format!("I could not reach your phone right now: {}", e),
+    }
+
+    if let Some((pct, state, charger)) = crate::ha::fetch_phone_battery_from_env() {
+        let chg = if state.eq_ignore_ascii_case("charging") {
+            if charger.is_empty() || charger == "none" {
+                " and charging".to_string()
+            } else {
+                format!(" and charging on {} power", charger)
+            }
+        } else if state.eq_ignore_ascii_case("full") {
+            " and fully charged".to_string()
+        } else {
+            " and not charging".to_string()
+        };
+        if online_str.is_empty() {
+            format!("Your phone is at {} percent battery{}.", pct, chg)
+        } else {
+            format!("{}, at {} percent battery{}.", online_str, pct, chg)
+        }
+    } else if !online_str.is_empty() {
+        format!("{}.", online_str)
+    } else {
+        "Your phone is connected.".into()
     }
 }
 
@@ -977,7 +1041,13 @@ pub fn detect_nectar_intent(text: &str) -> Option<NectarQuery> {
     }
 
     // All device stats (PC + Phone) vs Phone-specific stats
-    let asks_stats = padded.contains(" stats ") || padded.contains(" status ") || padded.contains(" telemetry ") || padded.contains(" battery ") || padded.contains(" health ");
+    let asks_stats = padded.contains(" stats ")
+        || padded.contains(" status ")
+        || padded.contains(" telemetry ")
+        || padded.contains(" battery ")
+        || padded.contains(" charging ")
+        || padded.contains(" charge ")
+        || padded.contains(" health ");
     if asks_stats && (padded.contains(" all device") || padded.contains(" all the stats ") || padded.contains(" device stats ") || padded.contains(" stats of the device ") || padded.contains(" stats of my device") || padded.contains(" both devices ")) {
         return Some(NectarQuery::AllDeviceStats);
     }

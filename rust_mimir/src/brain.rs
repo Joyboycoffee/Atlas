@@ -1,10 +1,12 @@
 //! Pure Groq ultra-fast STT + smart conversational brain for Mimir with HA and PC control.
 
-use crate::ha::HaClient;
+use crate::calendar::{detect_calendar_intent, CalendarIntent, CalendarManager};
+use crate::ha::{current_ist_ymd, HaClient};
 use crate::antigravity::{
     detect_antigravity_intent, get_antigravity_hub, get_last_antigravity_task, list_conversations,
     send_antigravity_prompt, AntigravityIntent,
 };
+use crate::memory::ProfileMemory;
 use crate::nectar::{
     detect_nectar_intent, handle_nectar_query_local, handle_nectar_tool, scrub_sensitive_for_cloud,
 };
@@ -366,7 +368,13 @@ pub struct MimirBrain {
     pub last_reply_sensitive: bool,
     pub last_backend: String,
     pub timer_mgr: Arc<Mutex<TimerManager>>,
+    pub calendar_mgr: Arc<Mutex<CalendarManager>>,
+    pub profile: Arc<Mutex<ProfileMemory>>,
     pub pending_antigravity_followup: bool,
+    pub pending_silent_tts: bool,
+    pub pending_brave_timer: Option<(u64, String)>,
+    pub pending_schedule_restore: bool,
+    pub last_spoken_reply: Option<String>,
 }
 
 impl MimirBrain {
@@ -385,13 +393,43 @@ impl MimirBrain {
             last_reply_sensitive: false,
             last_backend: "none".into(),
             timer_mgr: Arc::new(Mutex::new(TimerManager::new())),
+            calendar_mgr: Arc::new(Mutex::new(CalendarManager::load(None, Vec::new()))),
+            profile: Arc::new(Mutex::new(ProfileMemory::load_or_default(None))),
             pending_antigravity_followup: false,
+            pending_silent_tts: false,
+            pending_brave_timer: None,
+            pending_schedule_restore: false,
+            last_spoken_reply: None,
         }
     }
 
     pub fn with_timer_mgr(mut self, timer_mgr: Arc<Mutex<TimerManager>>) -> Self {
         self.timer_mgr = timer_mgr;
         self
+    }
+
+    pub fn with_calendar_mgr(mut self, calendar_mgr: Arc<Mutex<CalendarManager>>) -> Self {
+        self.calendar_mgr = calendar_mgr;
+        self
+    }
+
+    pub fn with_profile(mut self, profile: Arc<Mutex<ProfileMemory>>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    fn record_turn(&mut self, user_text: &str, reply: &str, sensitive: bool) {
+        self.last_spoken_reply = Some(reply.to_string());
+        if !self.private_mode {
+            if sensitive {
+                self.history.push(json!({"role": "user", "content": "Check private phone notification or OTP"}));
+                self.history.push(json!({"role": "assistant", "content": "I checked your private phone information locally."}));
+            } else {
+                self.history.push(json!({"role": "user", "content": scrub_sensitive_for_cloud(user_text)}));
+                self.history.push(json!({"role": "assistant", "content": reply}));
+            }
+        }
+        self.last_turn = Instant::now();
     }
 
     fn tools(&self) -> Value {
@@ -434,7 +472,8 @@ impl MimirBrain {
                                 "hid_status",
                                 "list_windows", "set_window_transparency", "system_transparency",
                                 "pin_window", "focus_window", "minimize_window", "maximize_window", "show_desktop",
-                                "lock_screen", "screen_off", "shutdown", "restart", "cancel_shutdown", "pc_stats"
+                                "lock_screen", "screen_off", "shutdown", "restart", "cancel_shutdown", "pc_stats",
+                                "create_restore_point"
                             ]
                         },
                         "target": {"type": "string", "description": "App/game name (e.g. brave, spotify, discord, valorant, chrome, vlc, steam, vscode, terminal), website or URL (e.g. youtube, https://youtube.com), audio device substring (e.g. 'realtek', 'usb'), search query, Wi-Fi SSID, window title/exe or 'foreground'."},
@@ -499,6 +538,39 @@ impl MimirBrain {
                 "name": "good_night",
                 "description": "Run the Good Night shutdown routine when the user explicitly says good night: arms a 10-second cancellable PC shutdown countdown and powers off the HP home server.",
                 "parameters": {"type": "object", "properties": {}}
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "calendar_control",
+                "description": "Read Gourav's schedule across his calendars and reminders, add an event to his schedule (with automatic phone alert), or remove an event.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["query", "add", "remove"]},
+                        "title": {"type": "string", "description": "Event title when adding or keyword when removing"},
+                        "day": {"type": "string", "enum": ["today", "tomorrow"]},
+                        "time_hh_mm": {"type": "string", "description": "Optional time like '8:00 AM' or '18:30'"},
+                        "notify_phone": {"type": "boolean"}
+                    },
+                    "required": ["action"]
+                }
+            }
+        }));
+        arr.push(json!({
+            "type": "function",
+            "function": {
+                "name": "memory_control",
+                "description": "Save or forget persistent personal facts, preferences, or routines about Gourav across sessions.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["remember", "forget"]},
+                        "fact": {"type": "string", "description": "Personal fact to remember or keyword to forget"}
+                    },
+                    "required": ["action", "fact"]
+                }
             }
         }));
         Value::Array(arr)
@@ -588,12 +660,73 @@ impl MimirBrain {
             let val = args["value"].as_str();
             return execute_pc_action(act, tgt, val);
         }
+        if name == "calendar_control" {
+            let act = args["action"].as_str().unwrap_or("query");
+            let day_str = args["day"].as_str().unwrap_or("today");
+            let date_ymd = if day_str == "tomorrow" {
+                crate::ha::current_ist_ymd_offset(1)
+            } else {
+                current_ist_ymd()
+            };
+            if act == "add" {
+                let title = args["title"].as_str().unwrap_or("scheduled event");
+                let tm = args["time_hh_mm"].as_str().and_then(crate::timer::parse_clock_time_hh_mm);
+                let notify = args["notify_phone"].as_bool().unwrap_or(true);
+                let msg = self.calendar_mgr.lock().unwrap().add_event(
+                    title,
+                    &date_ymd,
+                    tm,
+                    notify,
+                    false,
+                    Some(&self.ha),
+                );
+                if notify {
+                    let _ = crate::nectar::notify_phone(&format!("Scheduled: {}", title));
+                }
+                return json!({"ok": true, "message": msg});
+            } else if act == "remove" {
+                let title = args["title"].as_str().unwrap_or("");
+                let msg = self.calendar_mgr.lock().unwrap().remove_matching(title);
+                return json!({"ok": true, "message": msg});
+            } else {
+                let extra = if day_str == "today" {
+                    self.timer_mgr.lock().unwrap().today_reminders_labels()
+                } else {
+                    Vec::new()
+                };
+                let sum = self.calendar_mgr.lock().unwrap().schedule_summary(
+                    &date_ymd,
+                    day_str,
+                    Some(&self.ha),
+                    &extra,
+                );
+                if sum.to_ascii_lowercase().contains("restore point") {
+                    self.pending_schedule_restore = true;
+                }
+                return json!({"ok": true, "schedule": sum});
+            }
+        }
+        if name == "memory_control" {
+            let act = args["action"].as_str().unwrap_or("remember");
+            let fact = args["fact"].as_str().unwrap_or("");
+            let msg = if act == "forget" {
+                self.profile.lock().unwrap().forget(fact)
+            } else {
+                self.profile.lock().unwrap().remember(fact)
+            };
+            return json!({"ok": true, "message": msg});
+        }
         json!({"ok": false, "error": format!("Unknown tool {}", name)})
     }
 
     pub fn ask(&mut self, user_text: &str) -> Result<String, String> {
         self.last_reply_sensitive = false;
         self.pending_local_reply = None;
+        self.pending_silent_tts = false;
+        self.pending_brave_timer = None;
+        let was_sched_restore = self.pending_schedule_restore;
+        self.pending_schedule_restore = false;
+
         let hist_ttl = if self.advanced_mode_active {
             Duration::from_secs(900)
         } else {
@@ -601,6 +734,50 @@ impl MimirBrain {
         };
         if self.last_turn.elapsed() > hist_ttl {
             self.history.clear();
+        }
+
+        // Exact repeat / "tell me what you just said" handler (never forgets local or spoken turns)
+        let low_q = format!(
+            " {} ",
+            user_text
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if low_q.contains(" what did you just say ")
+            || low_q.contains(" tell me what you just said ")
+            || low_q.contains(" what you just said ")
+            || low_q.contains(" repeat what you said ")
+            || low_q.contains(" say that again ")
+        {
+            if let Some(prev) = self.last_spoken_reply.clone() {
+                self.last_backend = "local-memory".into();
+                self.last_turn = Instant::now();
+                return Ok(format!("I just told you: {}", prev));
+            }
+        }
+
+        // Schedule follow-up confirmation (e.g. schedule mentioned "make a restore point" -> user says "yes, do it")
+        if was_sched_restore
+            && (low_q.contains(" yes ") || low_q.contains(" do it ") || low_q.contains(" go ahead ") || low_q.contains(" make it "))
+            && !low_q.contains(" no ")
+            && !low_q.contains(" cancel ")
+        {
+            let res = execute_pc_action("create_restore_point", None, None);
+            let reply = if res["ok"].as_bool() == Some(true) {
+                let desc = res["description"].as_str().unwrap_or("Reminder");
+                format!("Done, brother — created Windows restore point '{}'.", desc)
+            } else {
+                let err = res["error"].as_str().unwrap_or("Failed creating restore point.");
+                format!("I could not create the restore point: {}", err)
+            };
+            self.last_backend = "local-pc".into();
+            self.record_turn(user_text, &reply, false);
+            return Ok(reply);
         }
 
         if let Some((priv_en, standalone)) = detect_private_mode_intent(user_text) {
@@ -616,7 +793,7 @@ impl MimirBrain {
                     "Offline private mode is off. Cloud voice transcription and AI chat are enabled again, while Nectar Link notifications and OTPs still stay 100 percent local.".to_string()
                 };
                 self.last_backend = "local-intent".into();
-                self.last_turn = Instant::now();
+                self.record_turn(user_text, &reply, false);
                 return Ok(reply);
             }
         }
@@ -632,20 +809,69 @@ impl MimirBrain {
                     "Advanced mode is off. Say Hey Mimir whenever you need me.".to_string()
                 };
                 self.last_backend = "local-intent".into();
-                if !self.private_mode {
-                    self.history.push(json!({"role": "user", "content": user_text}));
-                    self.history.push(json!({"role": "assistant", "content": reply}));
-                }
-                self.last_turn = Instant::now();
+                self.record_turn(user_text, &reply, false);
                 return Ok(reply);
             }
         }
 
-        // Fast local path for timers and reminders (works both offline and online)
+        // Fast local path for Calendar & Schedule (before PC intent so "add make a restore point to my schedule" adds to calendar!)
+        if let Some(cal_intent) = detect_calendar_intent(user_text) {
+            let reply = match cal_intent {
+                CalendarIntent::QuerySchedule { date_ymd, date_label } => {
+                    let extra = if date_ymd == current_ist_ymd() {
+                        self.timer_mgr.lock().unwrap().today_reminders_labels()
+                    } else {
+                        Vec::new()
+                    };
+                    let sum = self.calendar_mgr.lock().unwrap().schedule_summary(
+                        &date_ymd,
+                        &date_label,
+                        Some(&self.ha),
+                        &extra,
+                    );
+                    if sum.to_ascii_lowercase().contains("restore point") {
+                        self.pending_schedule_restore = true;
+                    }
+                    sum
+                }
+                CalendarIntent::AddEvent { title, date_ymd, time_hh_mm, notify_phone, repeat_daily } => {
+                    let conf = self.calendar_mgr.lock().unwrap().add_event(
+                        &title,
+                        &date_ymd,
+                        time_hh_mm,
+                        notify_phone,
+                        repeat_daily,
+                        Some(&self.ha),
+                    );
+                    if notify_phone {
+                        let _ = crate::nectar::notify_phone(&format!("Scheduled: {}", title));
+                    }
+                    conf
+                }
+                CalendarIntent::RemoveEvent { query } => {
+                    self.calendar_mgr.lock().unwrap().remove_matching(&query)
+                }
+            };
+            self.last_backend = "local-calendar".into();
+            self.record_turn(user_text, &reply, false);
+            return Ok(reply);
+        }
+
+        // Fast local path for countdown timers, clock reminders, and recurring daily reminders
         if let Some(t_intent) = parse_timer_intent(user_text) {
             let reply = match t_intent {
                 TimerIntent::SetTimer { duration_secs, label, is_reminder } => {
                     let (_, conf) = self.timer_mgr.lock().unwrap().add_timer(duration_secs, &label, is_reminder);
+                    if !is_reminder {
+                        self.pending_silent_tts = true;
+                        self.pending_brave_timer = Some((duration_secs, label));
+                    }
+                    conf
+                }
+                TimerIntent::SetScheduled { hh, mm, label, repeat_daily, tomorrow_forced } => {
+                    let (_, conf) = self.timer_mgr.lock().unwrap().add_scheduled_reminder(
+                        hh, mm, &label, repeat_daily, tomorrow_forced,
+                    );
                     conf
                 }
                 TimerIntent::CancelTimer { query } => {
@@ -657,7 +883,7 @@ impl MimirBrain {
                 }
             };
             self.last_backend = "local-timer".into();
-            self.last_turn = Instant::now();
+            self.record_turn(user_text, &reply, false);
             return Ok(reply);
         }
 
@@ -716,23 +942,23 @@ impl MimirBrain {
                 }
             };
             self.last_backend = "local-antigravity".into();
-            self.last_turn = Instant::now();
+            self.record_turn(user_text, &reply, false);
             return Ok(reply);
         }
 
-        // Fast local path for PC apps, Brave browser, YouTube, Spotify resume, media keys & volume
+        // Fast local path for PC apps, Brave browser, YouTube, Spotify resume, media keys, restore point & volume
         if let Some(pc_reply) = detect_pc_intent(user_text) {
             self.last_backend = "local-pc".into();
-            self.last_turn = Instant::now();
+            self.record_turn(user_text, &pc_reply, false);
             return Ok(pc_reply);
         }
 
-        // Strict local path BEFORE any cloud LLM: zero Nectar Link data or OTPs ever touch Groq
+        // Strict local path BEFORE any cloud LLM: zero Nectar Link notification bodies/OTPs ever touch Groq
         if let Some(nq) = detect_nectar_intent(user_text) {
             let (reply, sensitive) = handle_nectar_query_local(nq);
             self.last_backend = "local-nectar".into();
             self.last_reply_sensitive = sensitive;
-            self.last_turn = Instant::now();
+            self.record_turn(user_text, &reply, sensitive);
             return Ok(reply);
         }
 
@@ -740,20 +966,21 @@ impl MimirBrain {
             let (reply, sensitive) = handle_offline_fallback_intent(user_text);
             self.last_backend = "local-offline".into();
             self.last_reply_sensitive = sensitive;
-            self.last_turn = Instant::now();
+            self.record_turn(user_text, &reply, sensitive);
             return Ok(reply);
         }
 
         let now_str = HaClient::now_ist_string();
         let ha_state = self.ha.get_summary();
         let ha_block = if ha_state.is_empty() {
-            "\nLive Home Assistant context: UNAVAILABLE (never invent sensor numbers, bills, forecasts, or entity_ids).".to_string()
+            "\nLive Home Assistant context: UNAVAILABLE right now (HP server may be asleep — still know your static home device inventory below, and never invent live sensor numbers or forecasts).".to_string()
         } else {
             format!(
-                "\nLive Home Assistant context (ONLY cite exact numbers/times/entities from here):\n{}",
+                "\nHome Assistant context (cite exact numbers/times/entities from here):\n{}",
                 ha_state
             )
         };
+        let profile_block = self.profile.lock().unwrap().facts_block();
 
         let mode_note = match detected_adv {
             Some((false, _)) => "STATE UPDATE: Advanced Mode has JUST been turned OFF per Gourav's command; confirm briefly and handle the rest of his request.",
@@ -763,26 +990,37 @@ impl MimirBrain {
         };
 
         let sys_prompt = format!(
-            "You are Mimir, the Smartest Man Alive from God of War, serving as Gourav's sharp, witty, loyal male AI assistant. \
-            Speak with Mimir's warm, grounded, clever conversational cadence (occasionally using 'aye', 'brother', or 'lad' lightly when it fits, never over-the-top or theatrical). \
-            HARDWARE & RUNTIME IDENTITY (CRITICAL FACTS): You run natively on Gourav's Windows Desktop PC ('Gourav-PC', Ryzen 5 7600X, RTX 3070, LAN 192.168.1.69) as mimir.exe — you do NOT run on his HP laptop! His HP laptop (192.168.1.50) only hosts Home Assistant, go2rtc camera relay, and Cloudflare Tunnel, which you control remotely over the LAN. \
-            About Gourav: he lives in Shimla, Himachal Pradesh; his sister's name is Parut; he uses an NFC Command Deck on his PC. \
-            ANTIGRAVITY COLLABORATION (CRITICAL FACT): Antigravity is Google's autonomous coding and engineering agent running directly on Gourav's PC in his IDE and workspace. You (Mimir) and Antigravity work together as a dual-AI team: Antigravity writes code, runs terminal commands, edits files, and performs technical development tasks; while you (Mimir) are his ambient voice companion who controls smart home and PC systems, answers questions, monitors Antigravity's task completions, and helps Gourav send prompts to Antigravity. If Gourav talks about Antigravity, prompt completions, or asks you to give a prompt to Antigravity, you know exactly what he means and assist him immediately! \
+            "You are Mimir, the Smartest Man Alive from God of War, serving as Gourav's sharp, witty, loyal male AI assistant and lifelong companion. \
+            Speak with Mimir's warm, grounded, clever conversational cadence (using 'aye', 'brother', or 'lad' lightly when natural). \
+            ABOUT GOURAV & HOUSEHOLD: Gourav lives in Shimla, Himachal Pradesh (HPSEBL domestic electricity connection). His sister's name is Parut; household members on Home Assistant include Gourav, Abhi, and Kuldeep. He uses an NFC Command Deck and Brave browser on his PC. \
+            ALWAYS CALL GOURAV'S PHONE SIMPLY 'your phone' (never recite device model strings or Nectar Link internal API details unless he explicitly asks for the technical model name).\n\
+            FULL PC HARDWARE CONFIGURATION (Gourav-PC, LAN 192.168.1.69, where mimir.exe runs):\n\
+            - CPU: AMD Ryzen 5 7600X (6 cores, 12 threads, up to 4.7 GHz) + integrated AMD Radeon Graphics\n\
+            - GPU: NVIDIA GeForce RTX 3070 (8 GB VRAM, 1920x1080 primary display)\n\
+            - RAM: 16 GB ADATA XPG DDR5 at 6000 MHz (15.11 GB usable)\n\
+            - Motherboard: Gigabyte B650 GAMING X AX V2\n\
+            - Storage: Crucial P3 Plus 500 GB NVMe SSD (C:), Toshiba 1 TB HDD, Seagate 500 GB drive\n\
+            - OS & Audio: Windows 11 Pro (Build 26300); USB PnP Audio Device mic/speakers + Realtek Audio speakers\n\
+            HOME DEVICES & SERVER CATALOG (controlled remotely via Home Assistant on HP Laptop server 192.168.1.50):\n\
+            - HP Laptop Server (192.168.1.50): Hosts Home Assistant, go2rtc camera relay, and Cloudflare Tunnel\n\
+            - Bedroom / Silent Fan: fan.silent_fan_silent_fan & switch.silent_fan_full_speed_override\n\
+            - Aama's Room TV: media_player.aama_s_room_lg_webos_tv_nano_lovely (LG 55-inch webOS NANO TV) & switch.lg_webos_tv_nano_lovely_screen\n\
+            - Kuldeep's TV / Device: notify.kuldeep_s_tv, battery/power telemetry\n\
+            - Outdoors PTZ Security Camera: camera.outdoors_cp_plus_outdoor_camera_profile_1 (CP Plus Outdoor Camera) with switch autofocus, IR lamp, wiper, reboot button\n\
+            - Gourav's Phone: Xiaomi Redmi Android 12 phone tracked via Nectar Link & Home Assistant sensors (sensor.gourav_s_phone_battery_level, battery_state, charger_type)\n\
+            ANTIGRAVITY COLLABORATION: Antigravity is Google's autonomous coding agent running directly on Gourav's PC. You and Antigravity work together as a team.\n\
             {} \
-            Current local date and time (IST) is {}.{}\n\
+            Current local date and time (IST) is {}.{}.{}\n\
             STRICT RULES:\n\
             1. Use ha_call_service for Home Assistant devices with exact entity_ids from Controllable devices.\n\
-            2. Use pc_control for Windows PC tasks: launching games/apps (check list_apps if unsure), switching sound devices (check audio_status if unsure), volume/media, Bluetooth/Wi-Fi, HID devices, window or system transparency, screen lock/off, or pc_stats. \
-            CRITICAL BROWSER & APP RULES: Gourav's default web browser is Brave ('brave', located at C:\\Users\\Gourav\\AppData\\Local\\BraveSoftware\\Brave-Browser\\Application\\brave.exe). When asked to open Brave, open the browser, or open a website (like YouTube or youtube.com), ALWAYS call pc_control(action='open_app', target='brave') or pc_control(action='open_url', target='https://...'). When asked to search YouTube or search a video for something, call pc_control(action='youtube_search', target=query). When asked to play YouTube music or personalized music, call pc_control(action='open_url', target='https://music.youtube.com', value='play'). NEVER claim you cannot open Brave or your browser! When asked to open Spotify and resume/play music, call pc_control(action='open_app', target='spotify', value='resume'). NEVER attempt to close games.\n\
-            3. CRITICAL: NEVER claim Advanced Mode is on or off in text without calling set_advanced_mode(enabled=true/false) in that turn — text alone does not switch modes.\n\
-            4. NEVER invent bills, units, temperatures, weather, or sunrise/sunset times.\n\
+            2. Use pc_control for Windows PC tasks (apps, Brave, YouTube, Spotify resume, audio devices, volume, Wi-Fi, Bluetooth, windows, lock/off, pc_stats, or create_restore_point when Gourav asks or confirms creating a Windows restore point).\n\
+            CRITICAL BROWSER & APP RULES: Default browser is Brave. Open URLs/YouTube/YouTube Music/Spotify via pc_control. NEVER claim you cannot open Brave or control audio. NEVER attempt to close games.\n\
+            3. CRITICAL: NEVER claim Advanced Mode is on or off without calling set_advanced_mode.\n\
+            4. NEVER invent live sensor readings, bills, or weather — only cite values present in Home Assistant context or PC stats.\n\
             5. Only confirm actions whose tool result returned ok=true; report the real reason cleanly if ok=false.\n\
-            6. Use timer_control to set timers or reminders, cancel timers, or check remaining time.\n\
-            7. If Gourav asks about Antigravity or wants to prompt Antigravity, assist him naturally as his collaborative partner.\n\
-            8. Reply in 1 to 3 clear natural spoken sentences. Never say entity_ids aloud. \
-            Keep clock times like 6:59 AM as digits and write symbols in words (rupees, percent, degrees Celsius). \
-            No markdown, bullet points, asterisks, emojis, or thinking tags.",
-            mode_note, now_str, ha_block
+            6. Use memory_control to remember new personal facts or preferences Gourav shares about himself.\n\
+            7. Refer to Gourav's phone naturally as 'your phone'. Keep replies concise (1 to 3 natural spoken sentences), no markdown, bullets, asterisks, emojis, entity_ids, or thinking tags.",
+            mode_note, now_str, ha_block, profile_block
         );
 
         let mut messages = vec![json!({"role": "system", "content": sys_prompt})];
@@ -817,7 +1055,7 @@ impl MimirBrain {
                                     // Abort cloud loop immediately: NEVER send notification/OTP data back to Groq or history
                                     self.last_backend = "local-nectar".into();
                                     self.last_reply_sensitive = sensitive;
-                                    self.last_turn = Instant::now();
+                                    self.record_turn(user_text, &local_reply, sensitive);
                                     return Ok(local_reply);
                                 }
                                 println!("[{}] Tool {}({}) -> {}", model, fname, parsed, res);
@@ -858,9 +1096,7 @@ impl MimirBrain {
                         }
                     }
                     self.last_backend = format!("groq:{}", model);
-                    self.history.push(json!({"role": "user", "content": safe_user_text}));
-                    self.history.push(json!({"role": "assistant", "content": reply}));
-                    self.last_turn = Instant::now();
+                    self.record_turn(user_text, &reply, false);
                     return Ok(reply);
                 }
             }

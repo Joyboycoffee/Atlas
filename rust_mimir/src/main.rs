@@ -7,7 +7,9 @@
 mod antigravity;
 mod audio;
 mod brain;
+mod calendar;
 mod ha;
+mod memory;
 mod nectar;
 mod pc;
 mod timer;
@@ -437,8 +439,24 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         .cloned()
         .unwrap_or_else(|| "server".into());
 
-    let mut brain = MimirBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token))
-        .with_timer_mgr(shared.timer_mgr.clone());
+    let mut ics_urls = Vec::new();
+    for key in ["GCAL_ICS_URL", "CALENDAR_ICS_URLS"] {
+        if let Some(raw) = env.get(key) {
+            for u in raw.split([',', ';']) {
+                let s = u.trim();
+                if s.starts_with("http://") || s.starts_with("https://") {
+                    ics_urls.push(s.to_string());
+                }
+            }
+        }
+    }
+    let cal_mgr = Arc::new(Mutex::new(calendar::CalendarManager::load(Some(base.clone()), ics_urls)));
+    let profile_mem = Arc::new(Mutex::new(memory::ProfileMemory::load_or_default(Some(base.join("mimir_profile.json")))));
+
+    let mut brain = MimirBrain::new(groq_key.clone(), HaClient::new(ha_url, ha_token).with_cache_dir(base.clone()))
+        .with_timer_mgr(shared.timer_mgr.clone())
+        .with_calendar_mgr(cal_mgr.clone())
+        .with_profile(profile_mem.clone());
     let wake_chime = build_chime_samples(587.33, 880.00);
     let done_chime = build_chime_samples(659.25, 440.00);
     let soft_pip = build_soft_pip();
@@ -490,10 +508,18 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 }
             };
 
-            // 1. Check expired timers
+            // 1. Check expired timers / recurring alarms & push phone notifications
             let expired_timers = shared.timer_mgr.lock().unwrap().poll_expired();
             for timer in expired_timers {
                 log_line(base, &format!("Timer '{}' ({}s) EXPIRED!", timer.label, timer.duration_secs));
+                let phone_title = if timer.is_reminder {
+                    format!("Reminder: {}", timer.label)
+                } else {
+                    format!("Timer finished: {}", timer.label)
+                };
+                std::thread::spawn(move || {
+                    let _ = nectar::notify_phone(&phone_title);
+                });
                 let _ = play_f32_wasapi(&wake_chime, 44100);
                 let _ = play_f32_wasapi(&soft_pip, 44100);
                 let msg = if timer.is_reminder {
@@ -518,19 +544,42 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     if lower.contains("dismiss") || lower.contains("stop") || lower.contains("cancel") || lower.contains("okay") || lower.contains("thank") || lower.contains("got it") {
                         update_status("speaking");
                         let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Timer dismissed.");
-                        drain_mic(&mic.rx, Duration::from_millis(480));
+                        drain_mic(&mic.rx, Duration::from_millis(240));
                     } else if lower.contains("add") || lower.contains("snooze") || lower.contains("more") {
                         let extra_secs = timer::extract_duration_seconds(&lower).unwrap_or(300);
                         let (_, conf) = shared.timer_mgr.lock().unwrap().add_timer(extra_secs, &timer.label, timer.is_reminder);
                         update_status("speaking");
                         let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &conf);
-                        drain_mic(&mic.rx, Duration::from_millis(480));
+                        drain_mic(&mic.rx, Duration::from_millis(240));
                     } else if let Ok(brain_reply) = brain.ask(&reply) {
                         update_status("speaking");
                         let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &brain_reply);
-                        drain_mic(&mic.rx, Duration::from_millis(480));
+                        drain_mic(&mic.rx, Duration::from_millis(240));
                     }
                 }
+                last_tts_end = Instant::now();
+                update_status(standby_label());
+            }
+
+            // 1b. Check due calendar events & alert PC + phone automatically
+            let due_events = brain.calendar_mgr.lock().unwrap().poll_due_events();
+            for ev in due_events {
+                log_line(base, &format!("Calendar event DUE: '{}'", ev.title));
+                if ev.notify_phone {
+                    let t_push = format!("Schedule: {}", ev.title);
+                    std::thread::spawn(move || {
+                        let _ = nectar::notify_phone(&t_push);
+                    });
+                }
+                let _ = play_f32_wasapi(&wake_chime, 44100);
+                update_status("speaking");
+                let _ = speak_mimir(
+                    voice_port,
+                    &piper_exe,
+                    &ryan_onnx,
+                    &format!("Scheduled reminder on your calendar: {}.", ev.title),
+                );
+                drain_mic(&mic.rx, Duration::from_millis(240));
                 last_tts_end = Instant::now();
                 update_status(standby_label());
             }
@@ -586,13 +635,22 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                             &format!("Mimir [Adv] ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
                                         );
                                     }
-                                    update_status("speaking");
-                                    if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
-                                        log_line(base, &format!("TTS error: {}", e));
+                                    if let Some((b_secs, b_lbl)) = brain.pending_brave_timer.take() {
+                                        let base_c = base.to_path_buf();
+                                        std::thread::spawn(move || pc::open_brave_timer(&base_c, b_secs, &b_lbl));
                                     }
-                                    // Flush acoustic reverb + speaker ring-out so Mimir never hears himself
-                                    let drain_ms = if brain.last_reply_sensitive { 380 } else { 240 };
-                                    drain_mic(&mic.rx, Duration::from_millis(drain_ms));
+                                    if brain.pending_silent_tts {
+                                        brain.pending_silent_tts = false;
+                                        play_f32_wasapi_async(soft_pip.clone(), 44100);
+                                    } else {
+                                        update_status("speaking");
+                                        if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
+                                            log_line(base, &format!("TTS error: {}", e));
+                                        }
+                                        // Flush acoustic reverb + speaker ring-out so Mimir never hears himself
+                                        let drain_ms = if brain.last_reply_sensitive { 380 } else { 240 };
+                                        drain_mic(&mic.rx, Duration::from_millis(drain_ms));
+                                    }
                                     last_tts_reply = reply;
                                     last_tts_end = Instant::now();
                                     adv_idle_start = Instant::now();
@@ -769,12 +827,21 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                             &format!("Mimir ({}, {:.2}s): {}", brain.last_backend, llm_dt, reply),
                                         );
                                     }
-                                    update_status("speaking");
-                                    if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
-                                        log_line(base, &format!("TTS error: {}", e));
+                                    if let Some((b_secs, b_lbl)) = brain.pending_brave_timer.take() {
+                                        let base_c = base.to_path_buf();
+                                        std::thread::spawn(move || pc::open_brave_timer(&base_c, b_secs, &b_lbl));
                                     }
-                                    let drain_ms = if brain.last_reply_sensitive { 380 } else { 240 };
-                                    drain_mic(&mic.rx, Duration::from_millis(drain_ms));
+                                    if brain.pending_silent_tts {
+                                        brain.pending_silent_tts = false;
+                                        play_f32_wasapi_async(soft_pip.clone(), 44100);
+                                    } else {
+                                        update_status("speaking");
+                                        if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
+                                            log_line(base, &format!("TTS error: {}", e));
+                                        }
+                                        let drain_ms = if brain.last_reply_sensitive { 380 } else { 240 };
+                                        drain_mic(&mic.rx, Duration::from_millis(drain_ms));
+                                    }
                                     last_tts_reply = reply;
                                     last_tts_end = Instant::now();
 
@@ -1153,7 +1220,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(9878);
 
-    let timer_mgr = Arc::new(Mutex::new(TimerManager::new()));
+    let timer_mgr = Arc::new(Mutex::new(TimerManager::load(base_dir.join("mimir_reminders.json"))));
     let shared = Arc::new(SharedState {
         status: Mutex::new("starting".into()),
         mic_name: Mutex::new("detecting...".into()),
@@ -1627,8 +1694,23 @@ mod tests {
             .ask("Check all device stats")
             .expect("local all device stats failed");
         assert_eq!(isolated_brain.last_backend, "local-nectar");
-        assert!(r_all_stats.contains("On your PC") && r_all_stats.contains("Nectar Link"));
+        assert!(r_all_stats.contains("On your PC") && r_all_stats.contains("Your phone"));
         println!("All device stats -> {}", r_all_stats);
+
+        let r_bat = isolated_brain
+            .ask("Can you tell me my phone's battery right now and current charging status as well?")
+            .expect("phone battery query failed");
+        assert_eq!(isolated_brain.last_backend, "local-nectar");
+        assert!(r_bat.contains("Your phone"));
+        assert!(!r_bat.contains("M2010J19SI"));
+        println!("Phone battery -> {}", r_bat);
+
+        let r_repeat = isolated_brain
+            .ask("Oh, tell me what you just said.")
+            .expect("repeat memory query failed");
+        assert_eq!(isolated_brain.last_backend, "local-memory");
+        assert!(r_repeat.contains("Your phone"));
+        println!("Repeat check -> {}", r_repeat);
 
         let r_phone_app = isolated_brain
             .ask("Open YouTube on my phone")
@@ -1658,18 +1740,24 @@ mod tests {
         let env = load_env(&PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir\.env"));
         let ha = HaClient::new("http://127.0.0.1:8123".into(), "".into());
         let timer_mgr = Arc::new(Mutex::new(TimerManager::new()));
-        let mut brain = MimirBrain::new(env["GROQ_API_KEY"].clone(), ha).with_timer_mgr(timer_mgr.clone());
+        let cal_mgr = Arc::new(Mutex::new(calendar::CalendarManager::load(None, Vec::new())));
+        let mut brain = MimirBrain::new(env["GROQ_API_KEY"].clone(), ha)
+            .with_timer_mgr(timer_mgr.clone())
+            .with_calendar_mgr(cal_mgr.clone());
 
         // 1. Test "Can you set a timer for 5 minutes please?"
         let r1 = brain.ask("Can you set a timer for 5 minutes please?").expect("timer set failed");
         assert_eq!(brain.last_backend, "local-timer");
         assert!(r1.contains("Timer set for 5 minutes"));
+        assert!(brain.pending_silent_tts);
+        assert!(brain.pending_brave_timer.is_some());
         assert_eq!(timer_mgr.lock().unwrap().timers.len(), 1);
 
         // 2. Test "Can you remind me after 5 minutes?"
         let r2 = brain.ask("Can you remind me after 5 minutes?").expect("reminder set failed");
         assert_eq!(brain.last_backend, "local-timer");
         assert!(r2.contains("Reminder set for 5 minutes"));
+        assert!(!brain.pending_silent_tts);
         assert_eq!(timer_mgr.lock().unwrap().timers.len(), 2);
 
         // 3. Test status check
@@ -1677,10 +1765,24 @@ mod tests {
         assert_eq!(brain.last_backend, "local-timer");
         assert!(r3.contains("remaining"));
 
-        // 4. Test cancel timer
+        // 4. Test cancel timer + recurring daily reminder + smart cancellation
         let r4 = brain.ask("Cancel the timer").expect("cancel failed");
         assert_eq!(brain.last_backend, "local-timer");
         assert!(r4.contains("Cancelled"));
+
+        let r_daily = brain.ask("Tell me everyday that im getting late at 8 am").expect("daily reminder failed");
+        assert!(r_daily.contains("Daily reminder set for 8:00 AM"));
+        let r_off = brain.ask("Turn off reminder about 8 pm late").expect("daily cancel failed");
+        assert!(r_off.contains("Turned off daily reminder"));
+
+        // 4b. Test Calendar add + query restore-point follow-up
+        let r_add_cal = brain.ask("Add make a restore point to my schedule today and my phone should notify me").expect("cal add failed");
+        assert_eq!(brain.last_backend, "local-calendar");
+        assert!(r_add_cal.contains("make a restore point"));
+        let r_q_cal = brain.ask("Oh, what is on my schedule today?").expect("cal query failed");
+        assert_eq!(brain.last_backend, "local-calendar");
+        assert!(r_q_cal.to_ascii_lowercase().contains("make a restore point"));
+        assert!(brain.pending_schedule_restore);
 
         // 5. Test summary cleaning for speech
         let raw_md = "```json\n{\"test\": 1}\n```\n# Header\nThis is the completed task. Everything is working smoothly.\n```rust\nfn main() {}\n```";
