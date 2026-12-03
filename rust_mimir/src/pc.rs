@@ -3,6 +3,7 @@
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,19 +19,22 @@ use windows_sys::Win32::System::SystemInformation::{
     GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
-    GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, GetSystemTimes, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, KEYEVENTF_KEYUP, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    keybd_event, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_RETURN, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BROADCAST, HWND_NOTOPMOST, HWND_TOPMOST,
-    LWA_ALPHA, SC_MONITORPOWER, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, WM_SETTINGCHANGE, WM_SYSCOMMAND, WS_EX_LAYERED, WS_EX_TOPMOST,
+    BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    HWND_BROADCAST, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SC_MONITORPOWER, SWP_NOMOVE,
+    SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WM_SETTINGCHANGE,
+    WM_SYSCOMMAND, WS_EX_LAYERED, WS_EX_TOPMOST,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -153,6 +157,192 @@ fn tap_win_combo(key: u8) {
         keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
         keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
     }
+}
+
+fn open_url_in_brave(url: &str) -> Result<(), String> {
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
+    if brave.exists() {
+        shell_open(&brave.to_string_lossy(), Some(url))
+    } else {
+        shell_open(url, None)
+    }
+}
+
+fn shared_media_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .resolver(crate::brain::resolve_ipv4_first)
+            .timeout_connect(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()
+    })
+}
+
+pub fn extract_first_youtube_video_id(html: &str) -> Option<String> {
+    const MARKER: &str = "\"videoRenderer\":{\"videoId\":\"";
+    let mut search_from = 0usize;
+    while let Some(rel) = html[search_from..].find(MARKER) {
+        let id_start = search_from + rel + MARKER.len();
+        if let Some(cand) = html.get(id_start..id_start + 11) {
+            if cand.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Some(cand.to_string());
+            }
+        }
+        search_from = id_start;
+    }
+    None
+}
+
+pub fn resolve_youtube_top_video_url(query: &str) -> (String, bool) {
+    let search_url = format!("https://www.youtube.com/results?search_query={}", url_encode(query));
+    if cfg!(test) {
+        return (search_url, false);
+    }
+    let Ok(resp) = shared_media_agent()
+        .get(&search_url)
+        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .set("Accept-Language", "en-US,en;q=0.9")
+        .timeout(Duration::from_secs(3))
+        .call()
+    else {
+        return (search_url, false);
+    };
+
+    let mut reader = resp.into_reader();
+    let mut buf = Vec::with_capacity(256 * 1024);
+    let mut chunk = [0u8; 32 * 1024];
+    while buf.len() < 512 * 1024 {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(vid) = extract_first_youtube_video_id(&text) {
+                    return (format!("https://www.youtube.com/watch?v={}", vid), true);
+                }
+            }
+        }
+    }
+    (search_url, false)
+}
+
+fn find_spotify_hwnd() -> Option<isize> {
+    enumerate_visible_windows()
+        .into_iter()
+        .find(|w| w.exe.eq_ignore_ascii_case("Spotify.exe"))
+        .map(|w| w.hwnd)
+}
+
+fn attach_and_focus_hwnd(hwnd_val: isize) {
+    unsafe {
+        let hwnd = hwnd_val as HWND;
+        ShowWindow(hwnd, SW_RESTORE);
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let mut fg_tid = 0u32;
+        if !fg.is_null() {
+            fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+        }
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+fn tap_ctrl_key(vk: u16) {
+    unsafe {
+        keybd_event(VK_CONTROL as u8, 0, 0, 0);
+        keybd_event(vk as u8, 0, 0, 0);
+        keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_CONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+fn send_unicode_text(text: &str) {
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    for code_unit in text.encode_utf16() {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: code_unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: code_unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    if !inputs.is_empty() {
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+}
+
+fn spawn_spotify_search_and_play(query: String) {
+    if cfg!(test) || query.trim().is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let roam_app = std::env::var("APPDATA").unwrap_or_default();
+        let spot_exe = PathBuf::from(&roam_app).join(r"Spotify\Spotify.exe");
+        let launch_target = if spot_exe.exists() {
+            spot_exe.to_string_lossy().into_owned()
+        } else {
+            "spotify:".to_string()
+        };
+        let was_visible = find_spotify_hwnd().is_some();
+        let _ = shell_open(&launch_target, None);
+
+        let mut hwnd = None;
+        for _ in 0..32 {
+            if let Some(h) = find_spotify_hwnd() {
+                hwnd = Some(h);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(220));
+        }
+        let Some(h) = hwnd else {
+            return;
+        };
+        // Allow Chromium/React UI to finish mounting on cold launch
+        std::thread::sleep(Duration::from_millis(if was_visible { 260 } else { 1500 }));
+        attach_and_focus_hwnd(h);
+        std::thread::sleep(Duration::from_millis(180));
+        // Spotify Desktop Ctrl+K focuses Quick Search; typing + Enter plays top result
+        tap_ctrl_key(0x4B); // 'K'
+        std::thread::sleep(Duration::from_millis(250));
+        tap_ctrl_key(0x41); // 'A' (clear any prior text)
+        std::thread::sleep(Duration::from_millis(40));
+        tap_vk(0x08, 1); // Backspace
+        std::thread::sleep(Duration::from_millis(40));
+        send_unicode_text(query.trim());
+        std::thread::sleep(Duration::from_millis(900));
+        tap_vk(VK_RETURN, 1);
+    });
 }
 
 pub fn url_encode(q: &str) -> String {
@@ -957,14 +1147,7 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     url = format!("https://{}", url);
                 }
-                let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-                let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
-                let res = if brave.exists() {
-                    shell_open(&brave.to_string_lossy(), Some(&url))
-                } else {
-                    shell_open(&url, None)
-                };
-                return match res {
+                return match open_url_in_brave(&url) {
                     Ok(()) => json!({"ok": true, "action": "open_url", "url": url}),
                     Err(e) => json!({"ok": false, "error": e}),
                 };
@@ -1006,13 +1189,7 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 url = format!("https://{}", url);
             }
-            let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-            let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
-            let res = if brave.exists() {
-                shell_open(&brave.to_string_lossy(), Some(&url))
-            } else {
-                shell_open(&url, None)
-            };
+            let res = open_url_in_brave(&url);
             if val == "play" || val == "resume" {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(2500));
@@ -1029,14 +1206,7 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                 return json!({"ok": false, "error": "Empty search query."});
             }
             let url = format!("https://www.google.com/search?q={}", url_encode(tgt));
-            let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-            let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
-            let res = if brave.exists() {
-                shell_open(&brave.to_string_lossy(), Some(&url))
-            } else {
-                shell_open(&url, None)
-            };
-            match res {
+            match open_url_in_brave(&url) {
                 Ok(()) => json!({"ok": true, "action": "web_search", "query": tgt}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
@@ -1046,13 +1216,7 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                 return json!({"ok": false, "error": "Empty YouTube query."});
             }
             let url = format!("https://www.youtube.com/results?search_query={}", url_encode(tgt));
-            let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-            let brave = PathBuf::from(local_app).join(r"BraveSoftware\Brave-Browser\Application\brave.exe");
-            let res = if brave.exists() {
-                shell_open(&brave.to_string_lossy(), Some(&url))
-            } else {
-                shell_open(&url, None)
-            };
+            let res = open_url_in_brave(&url);
             if val == "play" || val == "resume" {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(2500));
@@ -1063,6 +1227,24 @@ pub fn execute_pc_action(action: &str, target: Option<&str>, value: Option<&str>
                 Ok(()) => json!({"ok": true, "action": "youtube_search", "query": tgt, "url": url}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
+        }
+        "youtube_play" => {
+            if tgt.is_empty() {
+                return json!({"ok": false, "error": "Empty YouTube song or video query."});
+            }
+            let (url, direct_watch) = resolve_youtube_top_video_url(tgt);
+            let res = if cfg!(test) { Ok(()) } else { open_url_in_brave(&url) };
+            match res {
+                Ok(()) => json!({"ok": true, "action": "youtube_play", "query": tgt, "url": url, "direct_watch": direct_watch}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
+        "spotify_play" => {
+            if tgt.is_empty() {
+                return json!({"ok": false, "error": "Empty Spotify song query."});
+            }
+            spawn_spotify_search_and_play(tgt.to_string());
+            json!({"ok": true, "action": "spotify_play", "query": tgt})
         }
         "audio_status" | "list_audio_devices" => audio_status(),
         "set_audio_device" | "switch_audio_device" => {
@@ -1324,7 +1506,7 @@ pub fn open_brave_timer(base_dir: &Path, secs: u64, label: &str) {
     let _ = execute_pc_action("open_url", Some(&url), None);
 }
 
-pub fn extract_browser_action(norm: &str) -> Option<(String, String)> {
+fn clean_conversational_phrase(norm: &str) -> &str {
     let mut clean = norm.trim();
     // Strip conversational prefixes
     for prefix in [
@@ -1361,6 +1543,53 @@ pub fn extract_browser_action(norm: &str) -> Option<(String, String)> {
             clean = clean[..clean.len() - suffix.len()].trim();
         }
     }
+    clean
+}
+
+fn normalize_song_query(raw: &str) -> &str {
+    let mut q = raw.trim();
+    for lead in ["the song ", "song ", "the track ", "track ", "some "] {
+        if let Some(rest) = q.strip_prefix(lead) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                q = trimmed;
+                break;
+            }
+        }
+    }
+    q
+}
+
+fn is_generic_resume_media_query(q: &str) -> bool {
+    matches!(
+        q.trim(),
+        "" | "music"
+            | "song"
+            | "songs"
+            | "some music"
+            | "my music"
+            | "a song"
+            | "track"
+            | "tracks"
+            | "playback"
+            | "audio"
+            | "it"
+            | "this"
+            | "that"
+            | "again"
+            | "resume"
+            | "playing"
+            | "spotify"
+    )
+}
+
+enum BrowserIntent {
+    OpenUrl { url: String, reply: String },
+    YoutubePlay { query: String, reply: String },
+}
+
+fn extract_browser_intent(norm: &str) -> Option<BrowserIntent> {
+    let clean = clean_conversational_phrase(norm);
 
     let is_yt = clean.contains("youtube") || clean.contains("youtube.com");
 
@@ -1381,14 +1610,14 @@ pub fn extract_browser_action(norm: &str) -> Option<(String, String)> {
             || clean.starts_with("play music on youtube");
 
         if is_personalized_music {
-            return Some((
-                "https://music.youtube.com".to_string(),
-                "Opening YouTube Music and starting your personalized music section now.".to_string(),
-            ));
+            return Some(BrowserIntent::OpenUrl {
+                url: "https://music.youtube.com".to_string(),
+                reply: "Opening YouTube Music and starting your personalized music section now.".to_string(),
+            });
         }
     }
 
-    // 2. YouTube Search or Video Search
+    // 2. YouTube Search or Direct Video/Song Play
     let mut yt_query = None;
     let mut is_play_action = false;
 
@@ -1421,13 +1650,23 @@ pub fn extract_browser_action(norm: &str) -> Option<(String, String)> {
     } else if clean.starts_with("search ") && clean.ends_with(" on youtube") {
         let q = &clean["search ".len()..clean.len() - " on youtube".len()];
         yt_query = Some(q.trim());
-    } else if clean.starts_with("play ") && clean.ends_with(" on youtube") {
-        let q = &clean["play ".len()..clean.len() - " on youtube".len()];
-        is_play_action = true;
-        yt_query = Some(q.trim());
-    } else if clean.starts_with("open youtube and play ") {
-        let q = clean["open youtube and play ".len()..].trim();
+    } else if let Some(rest) = clean.strip_prefix("play ") {
+        for pat in [" on youtube", " in youtube", " from youtube"] {
+            if let Some(q) = rest.strip_suffix(pat) {
+                is_play_action = true;
+                yt_query = Some(normalize_song_query(q));
+                break;
+            }
+        }
+    } else if let Some(q) = clean.strip_prefix("open youtube and play ") {
+        let q = normalize_song_query(q);
         if q != "music" && q != "some music" && q != "my music" {
+            is_play_action = true;
+            yt_query = Some(q);
+        }
+    } else if let Some(q) = clean.strip_prefix("on youtube play ").or_else(|| clean.strip_prefix("youtube play ")) {
+        let q = normalize_song_query(q);
+        if !q.is_empty() && q != "music" && q != "some music" {
             is_play_action = true;
             yt_query = Some(q);
         }
@@ -1436,18 +1675,22 @@ pub fn extract_browser_action(norm: &str) -> Option<(String, String)> {
     if let Some(q) = yt_query {
         let trimmed_q = q.trim();
         if trimmed_q.is_empty() || trimmed_q == "this" {
-            return Some((
-                "https://www.youtube.com".to_string(),
-                "Opening YouTube for your search now.".to_string(),
-            ));
+            return Some(BrowserIntent::OpenUrl {
+                url: "https://www.youtube.com".to_string(),
+                reply: "Opening YouTube for your search now.".to_string(),
+            });
+        }
+        if is_play_action {
+            return Some(BrowserIntent::YoutubePlay {
+                query: trimmed_q.to_string(),
+                reply: format!("Playing {} on YouTube now.", trimmed_q),
+            });
         }
         let url = format!("https://www.youtube.com/results?search_query={}", url_encode(trimmed_q));
-        let reply = if is_play_action {
-            format!("Playing {} on YouTube now.", trimmed_q)
-        } else {
-            format!("Searching YouTube for {} now.", trimmed_q)
-        };
-        return Some((url, reply));
+        return Some(BrowserIntent::OpenUrl {
+            url,
+            reply: format!("Searching YouTube for {} now.", trimmed_q),
+        });
     }
 
     // 3. Google Web Search
@@ -1455,17 +1698,52 @@ pub fn extract_browser_action(norm: &str) -> Option<(String, String)> {
         let q = clean["search google for ".len()..].trim();
         if !q.is_empty() {
             let url = format!("https://www.google.com/search?q={}", url_encode(q));
-            return Some((url, format!("Searching Google for {} now.", q)));
+            return Some(BrowserIntent::OpenUrl {
+                url,
+                reply: format!("Searching Google for {} now.", q),
+            });
         }
     } else if clean.starts_with("google ") {
         let q = clean["google ".len()..].trim();
         if !q.is_empty() && q != "chrome" {
             let url = format!("https://www.google.com/search?q={}", url_encode(q));
-            return Some((url, format!("Searching Google for {} now.", q)));
+            return Some(BrowserIntent::OpenUrl {
+                url,
+                reply: format!("Searching Google for {} now.", q),
+            });
         }
     }
 
     None
+}
+
+fn extract_spotify_song_query(clean: &str) -> Option<String> {
+    let song = if let Some(rest) = clean.strip_prefix("play ") {
+        let mut found = None;
+        for pat in [" on spotify", " in spotify", " from spotify"] {
+            if let Some(q) = rest.strip_suffix(pat) {
+                found = Some(normalize_song_query(q));
+                break;
+            }
+        }
+        found?
+    } else if let Some(q) = clean
+        .strip_prefix("open spotify and play ")
+        .or_else(|| clean.strip_prefix("launch spotify and play "))
+        .or_else(|| clean.strip_prefix("start spotify and play "))
+        .or_else(|| clean.strip_prefix("on spotify play "))
+        .or_else(|| clean.strip_prefix("spotify play "))
+    {
+        normalize_song_query(q)
+    } else {
+        return None;
+    };
+
+    if is_generic_resume_media_query(song) {
+        None
+    } else {
+        Some(song.to_string())
+    }
 }
 
 pub fn detect_pc_intent(text: &str) -> Option<String> {
@@ -1504,20 +1782,34 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
         return None;
     }
 
-    // 1. Compound: Open Spotify & Resume / Play
-    // e.g. "can you open spotify and resume playing", "open spotify and play", "launch spotify and play music"
+    let clean_phrase = clean_conversational_phrase(&norm);
+
+    // 1. Compound: Spotify Play a Specific Song OR Open Spotify & Resume
     if padded.contains(" spotify ") && (padded.contains(" resume ") || padded.contains(" play ") || padded.contains(" playing ")) {
+        if let Some(song) = extract_spotify_song_query(clean_phrase) {
+            let _ = execute_pc_action("spotify_play", Some(&song), None);
+            return Some(format!("Playing {} on Spotify now.", song));
+        }
         let _ = execute_pc_action("open_app", Some("spotify"), Some("resume"));
         return Some("Spotify is launching now and resuming playback.".to_string());
     }
 
-    // 2. YouTube Search, Video Search, YouTube Personalized Music & Web Search
-    // e.g. "open youtube and search for interstellar theme", "search a video for quantum computing", "open youtube and play some music"
-    if let Some((url, reply)) = extract_browser_action(&norm) {
-        let is_music = url.contains("music.youtube.com");
-        let val_arg = if is_music { Some("play") } else { None };
-        let _ = execute_pc_action("open_url", Some(&url), val_arg);
-        return Some(reply);
+    // 2. YouTube Direct Play, YouTube Search, YouTube Personalized Music & Web Search
+    if let Some(intent) = extract_browser_intent(&norm) {
+        match intent {
+            BrowserIntent::OpenUrl { url, reply } => {
+                let is_music = url.contains("music.youtube.com");
+                let val_arg = if is_music { Some("play") } else { None };
+                if !cfg!(test) {
+                    let _ = execute_pc_action("open_url", Some(&url), val_arg);
+                }
+                return Some(reply);
+            }
+            BrowserIntent::YoutubePlay { query, reply } => {
+                let _ = execute_pc_action("youtube_play", Some(&query), None);
+                return Some(reply);
+            }
+        }
     }
 
     // 2. Open Brave / Default Browser / YouTube / Apps / Sites
@@ -1587,7 +1879,35 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
         }
     }
 
-    // 3. Media Controls
+    // 3. Default Music Player = Spotify when a song is requested without naming a platform
+    // (e.g. "Play Starboy", "Can you play Blinding Lights?"), while preserving games & generic "play music" resume
+    if let Some(raw_play) = clean_phrase.strip_prefix("play ") {
+        let song_q = normalize_song_query(raw_play);
+        let q_pad = format!(" {} ", song_q);
+        let non_spotify_target = q_pad.contains(" youtube ")
+            || q_pad.contains(" tv ")
+            || q_pad.contains(" brave ")
+            || q_pad.contains(" chrome ")
+            || q_pad.contains(" browser ")
+            || q_pad.contains(" vlc ")
+            || q_pad.contains(" speaker ")
+            || q_pad.contains(" speakers ")
+            || song_q.starts_with("a video ")
+            || song_q.starts_with("video ");
+        if !is_generic_resume_media_query(song_q) && !non_spotify_target {
+            let curated = collect_curated_apps();
+            if curated.contains_key(song_q) {
+                if !cfg!(test) {
+                    let _ = execute_pc_action("open_app", Some(song_q), None);
+                }
+                return Some(format!("Launching {} on your PC.", song_q));
+            }
+            let _ = execute_pc_action("spotify_play", Some(song_q), None);
+            return Some(format!("Playing {} on Spotify now.", song_q));
+        }
+    }
+
+    // 4. Media Controls
     // "resume playing", "resume music", "resume playback", "play music", "play song", "unpause"
     if padded.contains(" resume playing ")
         || padded.contains(" resume music ")
@@ -1737,6 +2057,32 @@ mod pc_tests {
         assert_eq!(
             detect_pc_intent("play starboy on youtube"),
             Some("Playing starboy on YouTube now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("Play Starboy"),
+            Some("Playing starboy on Spotify now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("Can you play Starboy on Spotify?"),
+            Some("Playing starboy on Spotify now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("Open Spotify and play Blinding Lights please"),
+            Some("Playing blinding lights on Spotify now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("Can you play the song Tum Hi Ho on YouTube?"),
+            Some("Playing tum hi ho on YouTube now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("play music"),
+            Some("Resuming playback.".to_string())
+        );
+        assert_eq!(
+            extract_first_youtube_video_id(
+                r#"{"videoRenderer":{"videoId":"xizN47Box_Y","title":{"runs":[{"text":"Starboy"}]}}}"#
+            ),
+            Some("xizN47Box_Y".to_string())
         );
     }
 }

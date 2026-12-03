@@ -18,7 +18,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-fn resolve_ipv4_first(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+pub fn resolve_ipv4_first(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
     static DNS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>> = OnceLock::new();
     let cache = DNS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
@@ -508,6 +508,7 @@ impl MimirBrain {
                             "type": "string",
                             "enum": [
                                 "list_apps", "open_app", "close_app", "open_url", "web_search", "youtube_search",
+                                "youtube_play", "spotify_play",
                                 "audio_status", "set_audio_device", "set_volume", "volume_up", "volume_down", "volume_mute",
                                 "media_play_pause", "media_next", "media_prev", "media_stop",
                                 "bluetooth_status", "bluetooth_on", "bluetooth_off",
@@ -519,7 +520,7 @@ impl MimirBrain {
                                 "create_restore_point"
                             ]
                         },
-                        "target": {"type": "string", "description": "App/game name (e.g. brave, spotify, discord, valorant, chrome, vlc, steam, vscode, terminal), website or URL (e.g. youtube, https://youtube.com), audio device substring (e.g. 'realtek', 'usb'), search query, Wi-Fi SSID, window title/exe or 'foreground'."},
+                        "target": {"type": "string", "description": "App/game name (e.g. brave, spotify, discord, valorant, chrome, vlc, steam, vscode, terminal), website or URL (e.g. youtube, https://youtube.com), audio device substring (e.g. 'realtek', 'usb'), song/video/search query (for spotify_play/youtube_play/youtube_search), Wi-Fi SSID, window title/exe or 'foreground'."},
                         "value": {"type": "string", "description": "Optional value: 'resume' or 'play' for Spotify, URL to open in browser, volume '0'..'100', transparency percent '15'..'100', 'on'/'off', or volume steps."}
                     },
                     "required": ["action"]
@@ -732,8 +733,8 @@ impl MimirBrain {
             {
                 return json!({"ok": false, "error": "Blocked: current message did not ask for a restore point."});
             }
-            if matches!(act, "open_app" | "open_url")
-                && !(u_low.contains("open") || u_low.contains("launch") || u_low.contains("start") || u_low.contains("play") || u_low.contains("search") || u_low.contains("resume") || u_low.contains("watch"))
+            if matches!(act, "open_app" | "open_url" | "spotify_play" | "youtube_play")
+                && !(u_low.contains("open") || u_low.contains("launch") || u_low.contains("start") || u_low.contains("play") || u_low.contains("search") || u_low.contains("resume") || u_low.contains("watch") || u_low.contains("put on") || u_low.contains("listen"))
             {
                 return json!({"ok": false, "error": "Blocked: current message did not ask to open or play anything."});
             }
@@ -1104,7 +1105,7 @@ impl MimirBrain {
             STRICT RULES:\n\
             1. Use ha_call_service for Home Assistant devices with exact entity_ids from Controllable devices.\n\
             2. Use pc_control for Windows PC tasks (apps, Brave, YouTube, Spotify resume, audio devices, volume, Wi-Fi, Bluetooth, windows, lock/off, pc_stats, or create_restore_point when Gourav asks or confirms creating a Windows restore point).\n\
-            CRITICAL BROWSER & APP RULES: Default browser is Brave. Open URLs/YouTube/YouTube Music/Spotify via pc_control. NEVER claim you cannot open Brave or control audio. NEVER attempt to close games.\n\
+            CRITICAL BROWSER & APP RULES: Default browser is Brave. Default music player is Spotify (`spotify_play` when Gourav says to play a song without naming a platform, or on Spotify); use `youtube_play` when he asks to play a song/video on YouTube so it opens and autoplays the top video directly. NEVER claim you cannot open Brave or control audio. NEVER attempt to close games.\n\
             3. CRITICAL: NEVER claim Advanced Mode is on or off without calling set_advanced_mode.\n\
             4. NEVER invent live sensor readings, bills, or weather — only cite values present in Home Assistant context or PC stats.\n\
             5. Only confirm actions whose tool result returned ok=true; report the real reason cleanly if ok=false.\n\
