@@ -151,18 +151,21 @@ impl VoskWakeSpotter {
             } else if let Some(pt) = v["partial"].as_str() {
                 let words: Vec<&str> = pt.split_whitespace().collect();
                 if let Some((wlen, has_trailing)) = Self::match_word_slice(&words, None, None, false) {
-                    if wlen == 3 && has_trailing {
+                    let allow_partial = (wlen == 3 && has_trailing)
+                        || (wlen == 2
+                            && !words.windows(2).any(|w| w[0] == "hey" && matches!(w[1], "mere" | "meer")));
+                    if allow_partial {
                         self.partial_streak = self.partial_streak.saturating_add(1);
                         if self.partial_streak >= 2 {
                             self.partial_streak = 0;
                             (self.fn_reset)(self.rec);
                             return Some(WakeHit {
                                 tag: "HeyMimir".to_string(),
-                                has_trailing_speech: true,
+                                has_trailing_speech: has_trailing,
                             });
                         }
                     } else {
-                        // Let non-trailing wakes resolve cleanly in done/finalize_speech (320ms) with word confidences & durations
+                        // Let 3-word non-trailing / "hey mere" wakes resolve in done/finalize_speech with word confidences & durations
                         self.partial_streak = 0;
                     }
                 } else {
@@ -199,7 +202,7 @@ impl VoskWakeSpotter {
     ) -> Option<(usize, bool)> {
         for i in 0..words.len() {
             // Reject phantom 30-60ms glottal/nasal onset bursts misclassified as "hey" before standalone "Mee-meer"/"May-mere"
-            let dur_ok = durs.map_or(true, |d| d[i] >= 0.085);
+            let dur_ok = durs.map_or(true, |d| d[i] >= 0.075);
             if !dur_ok {
                 continue;
             }
@@ -228,6 +231,9 @@ impl VoskWakeSpotter {
                         continue;
                     }
                     (0.48, 0.34)
+                } else if matches!(words[i + 1], "mere" | "meer") {
+                    // Single-syllable "mere"/"meer" needs strong "hey" so "May-mere" never slips in as "hey mere"
+                    (0.62, 0.40)
                 } else {
                     (0.42, 0.25)
                 };
