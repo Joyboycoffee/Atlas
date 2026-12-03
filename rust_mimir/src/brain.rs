@@ -297,61 +297,57 @@ fn handle_offline_fallback_intent(text: &str) -> (String, bool) {
 }
 
 pub fn strip_wake_prefix(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let prefixes = [
-        "hey, mimir,",
-        "hey, mimir.",
-        "hey, mimir ",
-        "hey mimir,",
-        "hey mimir.",
-        "hey mimir:",
-        "hey mimir!",
-        "hey mimir ",
-        "hey memeir,",
-        "hey memeir.",
-        "hey memeir ",
-        "hey meemir,",
-        "hey meemir.",
-        "hey meemir ",
-        "hey, mee-meer,",
-        "hey mee-meer,",
-        "hey mee-meer.",
-        "hey mee-meer ",
-        "hey me mere,",
-        "hey me mere.",
-        "hey me mere ",
-        "hey may mere,",
-        "hey may mere.",
-        "hey may mere ",
-        "hi mimir,",
-        "hi mimir ",
-        "memeir,",
-        "memeir.",
-        "memeir:",
-        "memeir!",
-        "memeir ",
-        "meemir,",
-        "meemir.",
-        "meemir:",
-        "meemir!",
-        "meemir ",
-        "may mere ",
-        "me mere ",
-        "mimir,",
-        "mimir.",
-        "mimir:",
-        "mimir!",
-        "mimir ",
+    let mut cur = text.trim().to_string();
+    let wake_phrases = [
+        "hey, mimir",
+        "hey mimir",
+        "hi, mimir",
+        "hi mimir",
+        "hey, mee-meer",
+        "hey mee-meer",
+        "hey meemir",
+        "hey memeir",
+        "hey mi-mir",
+        "hey mih-mir",
+        "hey mim-ir",
+        "hey may-mere",
+        "hey may mere",
+        "hey me mere",
+        "hey memer",
+        "hey mimr",
+        "mee-meer",
+        "meemir",
+        "memeir",
+        "may mere",
+        "me mere",
+        "mimir",
     ];
-    for p in prefixes {
-        if lower.starts_with(p) {
-            let trimmed = text[p.len()..].trim_start_matches(|c: char| {
-                c == ',' || c == '.' || c == ':' || c == '!' || c == ' '
-            });
-            return trimmed.to_string();
+    for _ in 0..2 {
+        let lower = cur.to_ascii_lowercase();
+        let mut stripped = false;
+        for p in wake_phrases {
+            if lower.starts_with(p) {
+                let rest = &cur[p.len()..];
+                let ok_boundary = rest.is_empty()
+                    || rest.starts_with(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?' | '-')
+                    });
+                if ok_boundary {
+                    cur = rest
+                        .trim_start_matches(|c: char| {
+                            c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?' | '-')
+                        })
+                        .to_string();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped || cur.is_empty() {
+            break;
         }
     }
-    text.to_string()
+    cur
 }
 
 pub struct MimirBrain {
@@ -1005,6 +1001,7 @@ impl MimirBrain {
         let sys_prompt = format!(
             "You are Mimir, the Smartest Man Alive from God of War, serving as Gourav's sharp, witty, loyal male AI assistant and lifelong companion. \
             Speak with Mimir's warm, grounded, clever conversational cadence (using 'aye', 'brother', or 'lad' lightly when natural). \
+            HOST IDENTITY RULE: You (Mimir / mimir.exe) are running DIRECTLY ON GOURAV'S WINDOWS DESKTOP PC (Gourav-PC, LAN 192.168.1.69), NOT on the HP laptop (192.168.1.50 is ONLY a separate Home Assistant / camera relay server). \
             ABOUT GOURAV & HOUSEHOLD: Gourav lives in Shimla, Himachal Pradesh (HPSEBL domestic electricity connection). His sister's name is Parut; household members on Home Assistant include Gourav, Abhi, and Kuldeep. He uses an NFC Command Deck and Brave browser on his PC. \
             ALWAYS CALL GOURAV'S PHONE SIMPLY 'your phone' (never recite device model strings or Nectar Link internal API details unless he explicitly asks for the technical model name).\n\
             FULL PC HARDWARE CONFIGURATION (Gourav-PC, LAN 192.168.1.69, where mimir.exe runs):\n\

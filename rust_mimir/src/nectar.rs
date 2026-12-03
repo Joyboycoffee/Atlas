@@ -824,32 +824,15 @@ fn known_android_package(app_low: &str) -> Option<&'static str> {
     }
 }
 
-fn known_android_app_url(app_low: &str) -> Option<String> {
-    if app_low.starts_with("http://") || app_low.starts_with("https://") {
-        return Some(app_low.to_string());
+fn is_explicit_web_url(target_low: &str) -> Option<String> {
+    let t = target_low.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        return Some(t.to_string());
     }
-    if app_low.contains('.') && !app_low.contains(' ') {
-        return Some(format!("https://{}", app_low));
+    if t.contains('.') && !t.contains(' ') {
+        return Some(format!("https://{}", t));
     }
-    let u = match app_low {
-        "youtube" | "yt" => "https://www.youtube.com",
-        "youtube music" | "yt music" => "https://music.youtube.com",
-        "spotify" => "https://open.spotify.com",
-        "whatsapp" => "https://wa.me",
-        "instagram" | "insta" => "https://www.instagram.com",
-        "maps" | "google maps" => "https://maps.google.com",
-        "gmail" | "mail" => "https://mail.google.com",
-        "telegram" => "https://t.me",
-        "discord" => "https://discord.com/app",
-        "reddit" => "https://www.reddit.com",
-        "twitter" | "x" => "https://x.com",
-        "netflix" => "https://www.netflix.com",
-        "amazon" => "https://www.amazon.in",
-        "github" => "https://github.com",
-        "chrome" | "google" | "browser" => "https://www.google.com",
-        _ => return None,
-    };
-    Some(u.to_string())
+    None
 }
 
 fn adb_open_app(target: &str) -> Result<String, String> {
@@ -985,18 +968,12 @@ fn open_phone_app(target: &str) -> String {
         };
     }
 
-    // 1. NectarLink web/App-Link path works over plain Wi-Fi without requiring debugging mode
-    if let Some(url) = known_android_app_url(&low) {
-        if let Ok(msg) = adb_open_app(target) {
-            return msg;
-        }
-        return match nectar_agent_do_with_timeout("link.open", Some(json!({"url": url})), Duration::from_millis(1800)) {
-            Ok(_) => format!("Sent {} to open on your phone via Nectar Link.", target),
-            Err(e) => format_nectar_error_for_user(&format!("opening {} on your phone", target), &e),
-        };
+    // 1. Direct real-phone ADB launch opens native apps directly on your phone screen (never clicks/links).
+    if let Ok(msg) = adb_open_app(target) {
+        return msg;
     }
 
-    // 2. For installed apps without web URLs (e.g. Ampere, GPay, Settings), check NectarLink Elevated App Windows first (~19ms)
+    // 2. NectarLink Elevated App Windows opens apps directly via NectarLink (without sending web links like wa.me).
     if nectar_app_windows_available() {
         if let Ok(v) = nectar_agent_do_with_timeout("mirror.apps", None, Duration::from_millis(3500)) {
             if let Some((app_name, pkg)) = find_mirror_app(&v, &low) {
@@ -1006,16 +983,25 @@ fn open_phone_app(target: &str) -> String {
                 };
             }
         }
+        if let Some(pkg) = known_android_package(&low) {
+            return match nectar_agent_do_with_timeout("mirror.open", Some(json!({"app": pkg})), Duration::from_millis(1800)) {
+                Ok(_) => format!("Opening {} via Nectar Link app window.", target),
+                Err(e) => format_nectar_error_for_user(&format!("opening {}", target), &e),
+            };
+        }
     }
 
-    // 3. Fallback to real USB / NectarLink-managed ADB phone if attached (never emulators)
-    if let Ok(msg) = adb_open_app(target) {
-        return msg;
+    // 3. Only send link.open when the user actually asked for an explicit web URL/domain (never map WhatsApp -> wa.me!).
+    if let Some(url) = is_explicit_web_url(&low) {
+        return match nectar_agent_do_with_timeout("link.open", Some(json!({"url": url})), Duration::from_millis(1800)) {
+            Ok(_) => format!("Sent link {} to open on your phone via Nectar Link.", url),
+            Err(e) => format_nectar_error_for_user(&format!("opening {}", url), &e),
+        };
     }
 
     format!(
-        "{} needs Nectar Link's Elevated app-window mode unlocked on your phone, brother. Plug in USB briefly or reconnect Elevated mode in Nectar Link so it can launch {} while still protecting your banking apps.",
-        target, target
+        "I couldn't open {} directly on your phone because Nectar Link Elevated app-window mode is currently locked and no USB phone connection is active, so I skipped sending a clickable web link. Unlock Elevated mode in Nectar Link on your phone or plug in USB to open apps directly.",
+        target
     )
 }
 
@@ -1714,7 +1700,22 @@ impl PhoneBatteryMonitor {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_emulator_adb_line, PhoneBatteryMonitor};
+    use super::{is_emulator_adb_line, is_explicit_web_url, open_phone_app, PhoneBatteryMonitor};
+
+    #[test]
+    fn test_phone_app_launch_never_fakes_wa_me_links() {
+        assert_eq!(is_explicit_web_url("whatsapp"), None);
+        assert_eq!(is_explicit_web_url("ampere"), None);
+        assert_eq!(is_explicit_web_url("youtube"), None);
+        assert_eq!(is_explicit_web_url("youtube.com"), Some("https://youtube.com".to_string()));
+        assert_eq!(is_explicit_web_url("https://wa.me/123"), Some("https://wa.me/123".to_string()));
+        if !cfg!(test) {
+            unreachable!();
+        }
+        // In test cfg, nectar_app_windows_available() is false -> must never emit "wa.me" or web link message for WhatsApp
+        let res = open_phone_app("whatsapp");
+        assert!(!res.contains("wa.me") && !res.contains("Sent whatsapp"));
+    }
 
     #[test]
     fn test_adb_filters_out_emulators() {

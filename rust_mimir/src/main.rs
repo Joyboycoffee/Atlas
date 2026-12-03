@@ -9,6 +9,7 @@ mod audio;
 mod brain;
 mod calendar;
 mod ha;
+mod kws;
 mod memory;
 mod nectar;
 mod pc;
@@ -20,10 +21,9 @@ use audio::{
     open_wasapi_16k, play_f32_wasapi, play_f32_wasapi_async, record_command_raw,
     record_command_raw_opts, speak_mimir, SoftMicAgc,
 };
-#[cfg(test)]
-use brain::strip_wake_prefix;
-use brain::{groq_stt, MimirBrain};
+use brain::{groq_stt, strip_wake_prefix, MimirBrain};
 use ha::HaClient;
+use kws::NeuralWakeSpotter;
 use pc::{execute_pc_action, get_telemetry_snapshot};
 use timer::TimerManager;
 use vosk::VoskWakeSpotter;
@@ -407,6 +407,77 @@ fn handle_interactive_followup(
     None
 }
 
+fn is_non_command_after_wake(cleaned_cmd: &str, samples_len: usize) -> bool {
+    let trimmed = cleaned_cmd.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | '-' | '"' | '\'')
+    });
+    if trimmed.len() <= 1 {
+        return true;
+    }
+    // Decline short non-verbal/chime Whisper artifacts (<0.80s) silently without calling LLM or TTS
+    if samples_len <= 12800 {
+        let lower = trimmed.to_ascii_lowercase();
+        const FILLERS: &[&str] = &[
+            "oh",
+            "ah",
+            "uh",
+            "um",
+            "hmm",
+            "hm",
+            "erm",
+            "huh",
+            "you",
+            "hey",
+            "hi",
+            "thank you",
+            "thanks",
+            "thanks for watching",
+            "thank you for watching",
+            "bye",
+            "okay",
+            "ok",
+            "yeah",
+            "yea",
+            "i'm",
+            "it",
+            "the",
+        ];
+        if FILLERS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Borderline neural wake detections (<0.85 confidence) vetoed ONLY when unconstrained offline Vosk
+/// clearly transcribes 3+ ordinary TV/chatter words with zero wake-like phonetics.
+fn is_clearly_non_wake_tv_speech(vosk_txt: &str) -> bool {
+    let words: Vec<String> = vosk_txt
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 3 {
+        return false;
+    }
+    !words.iter().any(|w| {
+        matches!(w.as_str(), "hey" | "hay" | "hi" | "a" | "ai")
+            || w.contains("mim")
+            || w.contains("meem")
+            || w.contains("mem")
+            || w.contains("mir")
+            || w.contains("mill")
+            || w.contains("meer")
+            || w.contains("mere")
+            || w.contains("may")
+            || w.contains("mey")
+            || w.contains("amir")
+    })
+}
+
 fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     let base = &shared.base_dir;
     let voice_port = shared.voice_port;
@@ -427,6 +498,17 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             return;
         }
     };
+    let mut kws = match NeuralWakeSpotter::load_default(base) {
+        Ok(k) => k,
+        Err(e) => {
+            log_line(base, &format!("FATAL Neural KWS init failed: {}", e));
+            return;
+        }
+    };
+    log_line(
+        base,
+        &format!("Google-style Neural Wake Spotter loaded (thresh={:.2})", kws.threshold),
+    );
 
     let ha_url = env
         .get("HA_URL")
@@ -525,8 +607,6 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         update_status("listening");
 
         let mut pre_buf: VecDeque<(Vec<f32>, f32)> = VecDeque::with_capacity(55);
-        let mut saw_voice_for_wake = false;
-        let mut quiet_after_voice: u8 = 0;
 
         while !shared.stop.load(Ordering::Relaxed) {
             let adv_on = shared.advanced_mode.load(Ordering::Relaxed);
@@ -637,9 +717,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
             if adv_on {
                 pre_buf.clear();
-                saw_voice_for_wake = false;
-                quiet_after_voice = 0;
                 spotter.reset();
+                kws.reset();
                 update_status(if priv_on { "private + adv" } else { "advanced live" });
 
                 if let Some(samples) = record_command_raw_opts(
@@ -766,7 +845,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 continue;
             }
 
-            // Standby Wake-Word Mode ("Hey Mimir")
+            // Standby Wake-Word Mode ("Hey Mimir" via Google-style Streaming Neural KWS)
             let mut manual = false;
             let mut wake_hit = None;
 
@@ -776,28 +855,14 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 match mic.rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(raw_chunk) => {
                         let mut boosted_in = raw_chunk;
-                        let (raw_rms, boosted) = agc.process_for_kws(&mut boosted_in);
+                        let (raw_rms, _) = agc.process_for_kws(&mut boosted_in);
                         if pre_buf.len() >= 30 {
                             pre_buf.pop_front();
                         }
-                        pre_buf.push_back((boosted_in, raw_rms));
-                        if raw_rms >= (agc.baseline_raw_rms * 1.35).max(0.00075) {
-                            saw_voice_for_wake = true;
-                            quiet_after_voice = 0;
-                        } else if saw_voice_for_wake {
-                            quiet_after_voice = quiet_after_voice.saturating_add(1);
-                        }
-                        if let Some(hit) = spotter.process_f32_chunk(&boosted) {
+                        pre_buf.push_back((boosted_in.clone(), raw_rms));
+                        let chunk_is_voiced = raw_rms >= (agc.baseline_raw_rms * 1.45).max(0.00085);
+                        if let Some(hit) = kws.process_f32_chunk(&boosted_in, chunk_is_voiced) {
                             wake_hit = Some(hit);
-                            saw_voice_for_wake = false;
-                            quiet_after_voice = 0;
-                        } else if saw_voice_for_wake && quiet_after_voice >= 4 {
-                            // 320ms silence after speech: survives brief "Hey, Mimir" pauses while finalizing casual wakes
-                            if let Some(hit) = spotter.finalize_speech() {
-                                wake_hit = Some(hit);
-                            }
-                            saw_voice_for_wake = false;
-                            quiet_after_voice = 0;
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -827,14 +892,39 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                             hit.tag, max_rms, agc.baseline_raw_rms
                         ),
                     );
-                    spotter.reset();
+                    kws.reset();
                     continue;
+                }
+                if hit.peak_prob < 0.85 {
+                    let pre_pcm: Vec<f32> = pre_buf
+                        .iter()
+                        .rev()
+                        .take(22)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .flat_map(|(c, _)| c.iter().copied())
+                        .collect();
+                    let pre_norm = normalize_peak(&pre_pcm);
+                    if let Ok(v_txt) = spotter.transcribe_offline_f32(&pre_norm) {
+                        if is_clearly_non_wake_tv_speech(&v_txt) {
+                            log_line(
+                                base,
+                                &format!(
+                                    "Wake '{}' vetoed as non-wake chatter (p={:.2}, vosk='{}')",
+                                    hit.tag, hit.peak_prob, v_txt
+                                ),
+                            );
+                            kws.reset();
+                            continue;
+                        }
+                    }
                 }
                 log_line(
                     base,
                     &format!(
-                        "Wake '{}' detected (trailing={}, max_rms={:.5}, baseline={:.5})!",
-                        hit.tag, hit.has_trailing_speech, max_rms, agc.baseline_raw_rms
+                        "Wake '{}' detected (p={:.2}, peak={:.2}, trailing={}, max_rms={:.5}, baseline={:.5})!",
+                        hit.tag, hit.prob, hit.peak_prob, hit.has_trailing_speech, max_rms, agc.baseline_raw_rms
                     ),
                 );
             } else {
@@ -843,13 +933,12 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
 
             update_status("listening command");
             let samples_opt = if wake_hit.as_ref().map_or(false, |h| h.has_trailing_speech) {
-                play_f32_wasapi_async(soft_pip.clone(), 44100);
                 let mut combined: Vec<f32> = pre_buf
                     .iter()
                     .flat_map(|(c, _)| c.iter().copied())
                     .collect();
-                // Trailing speech already started in pre_buf: wait <= 1s for extra words instead of 6s stall
-                if let Some(tail) = record_command_raw_opts(&mic.rx, &mut agc, 1, 1, None) {
+                // User is still speaking continuously: wait full 2.00s silence after they stop speaking
+                if let Some(tail) = record_command_raw_opts(&mic.rx, &mut agc, 2, 1, None) {
                     if tail.len() >= 1280 {
                         combined.extend_from_slice(&tail);
                     }
@@ -860,13 +949,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     None
                 }
             } else {
-                // Non-blocking crisp pip + immediate capture (no 400ms dead window clipping first words)
+                // Non-blocking crisp pip + 2.00s initial silence window / 2.00s post-speech silence
                 play_f32_wasapi_async(soft_pip.clone(), 44100);
                 record_command_raw(&mic.rx, &mut agc)
             };
 
             if let Some(samples) = samples_opt {
-                play_f32_wasapi_async(done_chime.clone(), 44100);
+                let sample_len = samples.len();
                 update_status("thinking");
                 let t0 = Instant::now();
                 let stt_res = if priv_on {
@@ -876,11 +965,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     groq_stt(&groq_key, &wav)
                 };
                 match stt_res {
-                    Ok(text) => {
+                    Ok(raw_text) => {
                         let stt_dt = t0.elapsed().as_secs_f32();
                         let stt_tag = if priv_on { "Offline Vosk" } else { "STT" };
-                        log_line(base, &format!("User ({:.2}s {}): {}", stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&text)));
-                        if text.len() > 1 {
+                        log_line(base, &format!("User ({:.2}s {}): {}", stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&raw_text)));
+                        let text = strip_wake_prefix(&raw_text);
+                        if !is_non_command_after_wake(&text, sample_len) {
+                            play_f32_wasapi_async(done_chime.clone(), 44100);
                             let t1 = Instant::now();
                             match brain.ask(&text) {
                                 Ok(reply) => {
@@ -1030,6 +1121,14 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     drain_mic(&mic.rx, Duration::from_millis(480));
                                 }
                             }
+                        } else {
+                            log_line(
+                                base,
+                                &format!(
+                                    "Declined as nothing said after wake ('{}').",
+                                    nectar::scrub_sensitive_for_cloud(&text)
+                                ),
+                            );
                         }
                     }
                     Err(e) => {
@@ -1044,10 +1143,11 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     }
                 }
             } else {
-                log_line(base, "No command speech detected after wake.");
+                log_line(base, "Declined as nothing said (2.0s silence after wake).");
             }
 
             pre_buf.clear();
+            kws.reset();
             spotter.reset();
             if shared.advanced_mode.load(Ordering::Relaxed) {
                 update_status(if shared.private_mode.load(Ordering::Relaxed) { "private + adv" } else { "advanced live" });
@@ -1932,5 +2032,184 @@ mod tests {
         assert_eq!(shared.pending_announcements.lock().unwrap().len(), 1);
         let popped = shared.pending_announcements.lock().unwrap().pop_front().unwrap();
         assert_eq!(popped.summary, "Done updating Mimir.");
+    }
+
+    #[test]
+    fn test_kws_python_rust_parity_and_streaming() {
+        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");
+        let vec_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(base.join("rust_mimir\\assets\\kws_test_vectors.json"))
+                .expect("kws_test_vectors.json missing"),
+        )
+        .expect("parse kws_test_vectors.json");
+
+        let mut kws = NeuralWakeSpotter::load_default(&base).expect("NeuralWakeSpotter init failed");
+
+        for key in ["pos", "neg"] {
+            let entry = &vec_json[key];
+            let samples: Vec<f32> = entry["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect();
+            let t0 = Instant::now();
+            let (logit, prob, first8) = kws.score_exact_window(&samples).expect("score_exact_window");
+            let dt = t0.elapsed();
+            let ref_logit = entry["logit"].as_f64().unwrap() as f32;
+            let ref_prob = entry["prob"].as_f64().unwrap() as f32;
+            let ref_f8: Vec<f32> = entry["feat_first8"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect();
+            for i in 0..8 {
+                let d = (first8[i] - ref_f8[i]).abs();
+                assert!(d < 5e-4, "Mel parity drift {}[{}]: rust={} py={}", key, i, first8[i], ref_f8[i]);
+            }
+            assert!(
+                (logit - ref_logit).abs() < 5e-3 && (prob - ref_prob).abs() < 2e-3,
+                "Logit/prob parity drift {}: rust=({:.4}, {:.4}) py=({:.4}, {:.4})",
+                key,
+                logit,
+                prob,
+                ref_logit,
+                ref_prob
+            );
+            println!("KWS parity [{}]: rust_p={:.4} py_p={:.4} ({:.2}ms)", key, prob, ref_prob, dt.as_secs_f32() * 1000.0);
+        }
+
+        // Streaming phrase check through SoftMicAgc (Piper neural voice)
+        let mut false_pos = Vec::new();
+        let mut misses = Vec::new();
+        for (phrase, expect) in [
+            ("Hey Mimir", true),
+            ("Hey Mi-mir", true),
+            ("Hey Mih-mir", true),
+            ("Hey Mim-ir", true),
+            ("Hey Mee-meer", true),
+            ("Hey May-mere", true),
+            ("Hey Mi-mir, open Valorant", true),
+            ("Hey Mimir, set a timer for ten minutes", true),
+            ("Mee-meer", false),
+            ("May-mere", false),
+            ("Mimir", false),
+            ("Hey", false),
+            ("Hey remember to check that", false),
+            ("Hey my friend how are you", false),
+            ("Hey look in the mirror", false),
+            ("Can you check my mirror", false),
+            ("I am a member of this", false),
+            ("Hey guys welcome back to the video", false),
+            ("Remember to look in the mirror", false),
+            ("Playing sound through my speakers", false),
+            ("Come to the TV", false),
+        ] {
+            kws.reset();
+            let speech = piper_synth_16k_test(&base, phrase);
+            let mut sig = vec![0.0f32; 8000];
+            for (idx, s) in sig.iter_mut().enumerate() {
+                *s = ((idx as f32 * 0.37).sin()) * 0.0003;
+            }
+            for s in &speech {
+                sig.push(s * 0.008);
+            }
+            for idx in 0..9600 {
+                sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
+            }
+            let mut agc = SoftMicAgc::new();
+            let mut hit_prob = 0.0f32;
+            let mut triggered = false;
+            for ch in sig.chunks(1280) {
+                let mut buf = ch.to_vec();
+                let (raw_rms, _) = agc.process_for_kws(&mut buf);
+                let voiced = raw_rms >= (agc.baseline_raw_rms * 1.45).max(0.00085);
+                if let Some(hit) = kws.process_f32_chunk(&buf, voiced) {
+                    triggered = true;
+                    hit_prob = hit_prob.max(hit.peak_prob);
+                } else {
+                    hit_prob = hit_prob.max(kws.last_prob());
+                }
+            }
+            println!("Neural KWS stream | {:40} | expect={} | trig={} (peak={:.3})", phrase, expect, triggered, hit_prob);
+            if expect && !triggered {
+                misses.push(phrase);
+            } else if !expect && triggered {
+                false_pos.push(phrase);
+            }
+        }
+        assert!(misses.is_empty(), "Neural KWS missed positive phrases: {:?}", misses);
+        assert!(false_pos.is_empty(), "Neural KWS false positives: {:?}", false_pos);
+    }
+
+    #[test]
+    fn test_two_second_silence_and_nothing_said() {
+        // 1. Bare wake phrases + punctuation must strip to "" and trigger nothing-said decline
+        assert_eq!(strip_wake_prefix("Hey Mimir"), "");
+        assert_eq!(strip_wake_prefix("Hey Mimir?"), "");
+        assert_eq!(strip_wake_prefix("Hey, Mimir!"), "");
+        assert_eq!(strip_wake_prefix("Mimir..."), "");
+        assert_eq!(strip_wake_prefix("Mimir's battery?"), "Mimir's battery?");
+        assert_eq!(strip_wake_prefix("Hey Mimir, open Valorant"), "open Valorant");
+
+        assert!(is_non_command_after_wake("", 6400));
+        assert!(is_non_command_after_wake("Oh.", 6400));
+        assert!(is_non_command_after_wake("you", 8000));
+        assert!(is_non_command_after_wake("Thank you.", 9600));
+        assert!(!is_non_command_after_wake("stop", 6400));
+        assert!(!is_non_command_after_wake("time", 6400));
+        assert!(!is_non_command_after_wake("status", 8000));
+        assert!(is_clearly_non_wake_tv_speech("and here we see s frank hunter approaching"));
+        assert!(!is_clearly_non_wake_tv_speech("hey may mere open valorant"));
+        assert!(!is_clearly_non_wake_tv_speech("hey mirror"));
+        assert!(!is_clearly_non_wake_tv_speech(""));
+
+        // 2. Empty 2.0s after wake -> record_command_raw must return None cleanly in ~2.0s ("nothing said")
+        let (tx_empty, rx_empty) = std::sync::mpsc::sync_channel(64);
+        let mut agc_empty = SoftMicAgc::new();
+        agc_empty.baseline_raw_rms = 0.0003;
+        std::thread::spawn(move || {
+            for _ in 0..30 {
+                if tx_empty.send(vec![0.0002f32; 1280]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+        let t_empty = Instant::now();
+        let rec_empty = record_command_raw(&rx_empty, &mut agc_empty);
+        let empty_dt = t_empty.elapsed();
+        assert!(rec_empty.is_none(), "2s silence must return None (nothing said)");
+        assert!(
+            empty_dt >= Duration::from_millis(1850) && empty_dt <= Duration::from_millis(2600),
+            "2s empty wait took {:?}",
+            empty_dt
+        );
+
+        // 3. Speech + 1.1s mid-sentence pause + more speech + 2.0s silence MUST NOT prematurely cut off at 1.1s!
+        let (tx, rx) = std::sync::mpsc::sync_channel(128);
+        let mut agc = SoftMicAgc::new();
+        agc.baseline_raw_rms = 0.0003;
+        let _ = tx.send(vec![0.0002f32; 1280]);
+        for _ in 0..6 {
+            let _ = tx.send(vec![0.04f32; 1280]); // Part 1 (480ms)
+        }
+        for _ in 0..14 {
+            let _ = tx.send(vec![0.0002f32; 1280]); // 1.12s pause (must NOT cut off!)
+        }
+        for _ in 0..6 {
+            let _ = tx.send(vec![0.04f32; 1280]); // Part 2 (480ms)
+        }
+        for _ in 0..27 {
+            let _ = tx.send(vec![0.0002f32; 1280]); // 2.16s final silence (>=25 chunks)
+        }
+        let rec = record_command_raw(&rx, &mut agc).expect("should capture both parts across 1.1s pause");
+        // Expect 2 chunks preroll + 6 + 14 + 6 + 25 = 53 chunks (67,840 samples)
+        assert!(
+            rec.len() >= 50 * 1280,
+            "1.12s pause cut off early! len={} samples (<64000)",
+            rec.len()
+        );
     }
 }

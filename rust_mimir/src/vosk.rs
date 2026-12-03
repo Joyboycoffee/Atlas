@@ -15,6 +15,7 @@ pub struct VoskRecognizer {
     _private: [u8; 0],
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WakeHit {
     pub tag: String,
@@ -33,6 +34,7 @@ type FnResult = unsafe extern "C" fn(*mut VoskRecognizer) -> *const c_char;
 type FnPartialResult = unsafe extern "C" fn(*mut VoskRecognizer) -> *const c_char;
 type FnReset = unsafe extern "C" fn(*mut VoskRecognizer);
 
+#[allow(dead_code)]
 pub struct VoskWakeSpotter {
     _deps: Vec<Library>,
     _lib: Library,
@@ -52,6 +54,7 @@ pub struct VoskWakeSpotter {
 
 unsafe impl Send for VoskWakeSpotter {}
 
+#[allow(dead_code)]
 impl VoskWakeSpotter {
     pub fn new(dll_dir: &Path, model_dir: &Path) -> Result<Self, String> {
         let mut deps = Vec::new();

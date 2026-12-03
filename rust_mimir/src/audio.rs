@@ -635,8 +635,9 @@ pub fn is_self_echo(stt_text: &str, last_reply: &str) -> bool {
 }
 
 /// Capture command using RAW RMS against real room baseline, then peak-normalize once at the end.
+/// Waits up to 2.0s for speech to begin and requires 2.0s (25 x 80ms chunks) of trailing silence before processing.
 pub fn record_command_raw(rx: &mpsc::Receiver<Vec<f32>>, agc: &mut SoftMicAgc) -> Option<Vec<f32>> {
-    record_command_raw_opts(rx, agc, 6, 2, None)
+    record_command_raw_opts(rx, agc, 2, 3, None)
 }
 
 pub fn record_command_raw_opts(
@@ -651,8 +652,8 @@ pub fn record_command_raw_opts(
     let mut speech_chunks = 0usize;
     let mut silence_chunks = 0usize;
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
-    let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 14);
-    let speech_thresh = (agc.baseline_raw_rms * 1.40).max(0.00080);
+    let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 16);
+    let speech_thresh = (agc.baseline_raw_rms * 1.85).max(0.00110);
 
     while Instant::now() < hard_deadline {
         if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {
@@ -690,17 +691,8 @@ pub fn record_command_raw_opts(
             silence_chunks = 0;
         } else if speech_started {
             silence_chunks += 1;
-            // Adaptive fast endpointing (80ms chunks): ~0.80s standby / ~0.96s advanced once phrase started
-            let silence_limit = if wait_secs <= 2 {
-                if speech_chunks >= 3 { 9 } else { 11 }
-            } else if wait_secs <= 8 {
-                if speech_chunks >= 4 { 10 } else { 12 }
-            } else if speech_chunks >= 4 {
-                12
-            } else {
-                14
-            };
-            if silence_chunks >= silence_limit {
+            // User-required 2.00s (25 x 80ms chunks) of trailing silence before processing
+            if silence_chunks >= 25 {
                 break;
             }
         }
