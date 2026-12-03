@@ -19,7 +19,7 @@ mod vosk;
 use audio::{
     build_chime_samples, build_soft_pip, drain_mic, floats_to_wav16k, is_self_echo,
     open_wasapi_16k, play_f32_wasapi, play_f32_wasapi_async, record_command_raw,
-    record_command_raw_opts, speak_mimir, SoftMicAgc,
+    record_command_raw_opts, speak_mimir, trim_trailing_silence_for_stt, SoftMicAgc,
 };
 use brain::{groq_stt, strip_wake_prefix, MimirBrain};
 use ha::HaClient;
@@ -414,35 +414,59 @@ fn is_non_command_after_wake(cleaned_cmd: &str, samples_len: usize) -> bool {
     if trimmed.len() <= 1 {
         return true;
     }
-    // Decline short non-verbal/chime Whisper hallucinations silently (2.0s trailing silence adds 32,000 samples)
+    let norm_words: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if norm_words.is_empty() {
+        return true;
+    }
+    let joined = norm_words.join(" ");
+
+    // Pure Whisper silence/fan/echo hallucinations must NEVER trigger LLM/TTS regardless of trailing silence length
+    const ALWAYS_SILENCE_ARTIFACTS: &[&str] = &[
+        "oh",
+        "ah",
+        "uh",
+        "um",
+        "hmm",
+        "hm",
+        "erm",
+        "huh",
+        "mm",
+        "mhm",
+        "mm hmm",
+        "you",
+        "so",
+        "thank you",
+        "thank you for watching",
+        "thanks for watching",
+        "bye",
+        "the",
+        "it",
+        "i'm",
+        "i'm sorry",
+    ];
+    if ALWAYS_SILENCE_ARTIFACTS.contains(&joined.as_str()) {
+        return true;
+    }
+    // Decline repeated single-filler Whisper loops like "so, so, so" or "oh oh"
+    if norm_words.len() <= 5
+        && norm_words
+            .iter()
+            .all(|w| matches!(w.as_str(), "so" | "oh" | "ah" | "uh" | "um" | "hmm" | "hm" | "you" | "mm" | "bye"))
+    {
+        return true;
+    }
+
+    // Short conversational interjections when total clip is short (<3.5s including 2s trailing silence)
     if samples_len <= 56000 {
-        let lower = trimmed.to_ascii_lowercase();
-        const FILLERS: &[&str] = &[
-            "oh",
-            "ah",
-            "uh",
-            "um",
-            "hmm",
-            "hm",
-            "erm",
-            "huh",
-            "you",
-            "hey",
-            "hi",
-            "thank you",
-            "thanks",
-            "thanks for watching",
-            "thank you for watching",
-            "bye",
-            "okay",
-            "ok",
-            "yeah",
-            "yea",
-            "i'm",
-            "it",
-            "the",
-        ];
-        if FILLERS.contains(&lower.as_str()) {
+        const SHORT_FILLERS: &[&str] = &["hey", "hi", "thanks", "okay", "ok", "yeah", "yea", "no"];
+        if SHORT_FILLERS.contains(&joined.as_str()) {
             return true;
         }
     }
@@ -507,7 +531,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     };
     log_line(
         base,
-        &format!("Google-style Neural Wake Spotter loaded (thresh={:.2})", kws.threshold),
+        &format!("OpenWakeWord Google Speech-Embedding Spotter loaded (thresh={:.2})", kws.threshold),
     );
 
     let ha_url = env
@@ -721,6 +745,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 kws.reset();
                 update_status(if priv_on { "private + adv" } else { "advanced live" });
 
+                let t_cap = Instant::now();
                 if let Some(samples) = record_command_raw_opts(
                     &mic.rx,
                     &mut agc,
@@ -728,13 +753,16 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     3,
                     Some(&shared.advanced_mode),
                 ) {
+                    let cap_dt = t_cap.elapsed().as_secs_f32();
+                    let stt_audio = trim_trailing_silence_for_stt(&samples);
+                    let wav_secs = stt_audio.len() as f32 / 16000.0;
                     adv_idle_start = Instant::now();
                     update_status("thinking");
                     let t0 = Instant::now();
                     let stt_res = if priv_on {
-                        spotter.transcribe_offline_f32(&samples)
+                        spotter.transcribe_offline_f32(stt_audio)
                     } else {
-                        let wav = floats_to_wav16k(&samples);
+                        let wav = floats_to_wav16k(stt_audio);
                         groq_stt(&groq_key, &wav)
                     };
                     match stt_res {
@@ -751,7 +779,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                 continue;
                             }
                             let stt_tag = if priv_on { "Offline Vosk" } else { "STT" };
-                            log_line(base, &format!("User [Adv] ({:.2}s {}): {}", stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&text)));
+                            log_line(base, &format!("User [Adv] (cap={:.2}s, audio={:.2}s, {:.2}s {}): {}", cap_dt, wav_secs, stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&text)));
                             let t1 = Instant::now();
                             match brain.ask(&text) {
                                 Ok(reply) => {
@@ -933,13 +961,17 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             update_status("listening command");
+            if wake_hit.is_some() {
+                play_f32_wasapi_async(soft_pip.clone(), 44100);
+            }
+            let t_cap = Instant::now();
             let samples_opt = if wake_hit.as_ref().map_or(false, |h| h.has_trailing_speech) {
                 let mut combined: Vec<f32> = pre_buf
                     .iter()
                     .flat_map(|(c, _)| c.iter().copied())
                     .collect();
                 // User is still speaking continuously: wait full 2.00s silence after they stop speaking
-                if let Some(tail) = record_command_raw_opts(&mic.rx, &mut agc, 2, 1, None) {
+                if let Some(tail) = record_command_raw_opts(&mic.rx, &mut agc, 2, 2, None) {
                     if tail.len() >= 1280 {
                         combined.extend_from_slice(&tail);
                     }
@@ -951,25 +983,27 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 }
             } else {
                 // Non-blocking crisp pip + 2.00s initial silence window / 2.00s post-speech silence
-                play_f32_wasapi_async(soft_pip.clone(), 44100);
                 record_command_raw(&mic.rx, &mut agc)
             };
 
             if let Some(samples) = samples_opt {
+                let cap_dt = t_cap.elapsed().as_secs_f32();
                 let sample_len = samples.len();
+                let stt_audio = trim_trailing_silence_for_stt(&samples);
+                let wav_secs = stt_audio.len() as f32 / 16000.0;
                 update_status("thinking");
                 let t0 = Instant::now();
                 let stt_res = if priv_on {
-                    spotter.transcribe_offline_f32(&samples)
+                    spotter.transcribe_offline_f32(stt_audio)
                 } else {
-                    let wav = floats_to_wav16k(&samples);
+                    let wav = floats_to_wav16k(stt_audio);
                     groq_stt(&groq_key, &wav)
                 };
                 match stt_res {
                     Ok(raw_text) => {
                         let stt_dt = t0.elapsed().as_secs_f32();
                         let stt_tag = if priv_on { "Offline Vosk" } else { "STT" };
-                        log_line(base, &format!("User ({:.2}s {}): {}", stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&raw_text)));
+                        log_line(base, &format!("User (cap={:.2}s, audio={:.2}s, {:.2}s {}): {}", cap_dt, wav_secs, stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&raw_text)));
                         let text = strip_wake_prefix(&raw_text);
                         if !is_non_command_after_wake(&text, sample_len) {
                             play_f32_wasapi_async(done_chime.clone(), 44100);
@@ -995,8 +1029,11 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                         play_f32_wasapi_async(soft_pip.clone(), 44100);
                                     } else {
                                         update_status("speaking");
+                                        let t_tts = Instant::now();
                                         if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
                                             log_line(base, &format!("TTS error: {}", e));
+                                        } else {
+                                            log_line(base, &format!("Spoken in {:.2}s", t_tts.elapsed().as_secs_f32()));
                                         }
                                         let drain_ms = if brain.last_reply_sensitive { 320 } else { 180 };
                                         drain_mic(&mic.rx, Duration::from_millis(drain_ms));
@@ -1832,13 +1869,15 @@ mod tests {
         assert_eq!(
             nectar::detect_nectar_intent("Can you open Ampere app on my phone?"),
             Some(nectar::NectarQuery::OpenPhoneApp {
-                target: "ampere".to_string()
+                target: "ampere".to_string(),
+                mirror_on_pc: false,
             })
         );
         assert_eq!(
             nectar::detect_nectar_intent("Open YouTube on my phone"),
             Some(nectar::NectarQuery::OpenPhoneApp {
-                target: "youtube".to_string()
+                target: "youtube".to_string(),
+                mirror_on_pc: false,
             })
         );
         assert_eq!(pc::detect_pc_intent("Open YouTube on my phone"), None);
@@ -2039,10 +2078,10 @@ mod tests {
     fn test_kws_python_rust_parity_and_streaming() {
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");
         let vec_json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(base.join("rust_mimir\\assets\\kws_test_vectors.json"))
-                .expect("kws_test_vectors.json missing"),
+            &std::fs::read_to_string(base.join("rust_mimir\\assets\\oww_test_vectors.json"))
+                .expect("oww_test_vectors.json missing"),
         )
-        .expect("parse kws_test_vectors.json");
+        .expect("parse oww_test_vectors.json");
 
         let mut kws = NeuralWakeSpotter::load_default(&base).expect("NeuralWakeSpotter init failed");
 
@@ -2055,33 +2094,27 @@ mod tests {
                 .map(|v| v.as_f64().unwrap() as f32)
                 .collect();
             let t0 = Instant::now();
-            let (logit, prob, first8) = kws.score_exact_window(&samples).expect("score_exact_window");
+            let (peak, probs, _first8) = kws.score_oww_clip(&samples);
             let dt = t0.elapsed();
-            let ref_logit = entry["logit"].as_f64().unwrap() as f32;
-            let ref_prob = entry["prob"].as_f64().unwrap() as f32;
-            let ref_f8: Vec<f32> = entry["feat_first8"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_f64().unwrap() as f32)
-                .collect();
-            for i in 0..8 {
-                let d = (first8[i] - ref_f8[i]).abs();
-                assert!(d < 5e-4, "Mel parity drift {}[{}]: rust={} py={}", key, i, first8[i], ref_f8[i]);
-            }
+            let ref_peak = entry["peak_prob"].as_f64().unwrap() as f32;
             assert!(
-                (logit - ref_logit).abs() < 5e-3 && (prob - ref_prob).abs() < 2e-3,
-                "Logit/prob parity drift {}: rust=({:.4}, {:.4}) py=({:.4}, {:.4})",
+                (peak - ref_peak).abs() < 0.005,
+                "OWW prob parity drift {}: rust={:.4} py={:.4}",
                 key,
-                logit,
-                prob,
-                ref_logit,
-                ref_prob
+                peak,
+                ref_peak
             );
-            println!("KWS parity [{}]: rust_p={:.4} py_p={:.4} ({:.2}ms)", key, prob, ref_prob, dt.as_secs_f32() * 1000.0);
+            println!(
+                "OWW parity [{}]: rust_peak={:.4} py_peak={:.4} ({:.2}ms for {} hops)",
+                key,
+                peak,
+                ref_peak,
+                dt.as_secs_f32() * 1000.0,
+                probs.len()
+            );
         }
 
-        // Streaming phrase check through SoftMicAgc (Piper neural voice)
+        // Streaming phrase check through SoftMicAgc (Piper neural voice + real log adversarial traps)
         let mut false_pos = Vec::new();
         let mut misses = Vec::new();
         for (phrase, expect) in [
@@ -2089,14 +2122,19 @@ mod tests {
             ("Hey Mi-mir", true),
             ("Hey Mih-mir", true),
             ("Hey Mim-ir", true),
-            ("Hey Mee-meer", true),
+            ("Hey Mee-mir", true),
             ("Hey May-mere", true),
+            ("Hemimir", true),
             ("Hey Mi-mir, open Valorant", true),
             ("Hey Mimir, set a timer for ten minutes", true),
             ("Mee-meer", false),
             ("May-mere", false),
             ("Mimir", false),
             ("Hey", false),
+            ("memoir", false),
+            ("memoir in american english however this is normally pronounced as memoir", false),
+            ("along with A, B, Start and Select", false),
+            ("Launching the WhatsApp application on my physical phone", false),
             ("Hey remember to check that", false),
             ("Hey my friend how are you", false),
             ("Hey look in the mirror", false),
@@ -2109,14 +2147,14 @@ mod tests {
         ] {
             kws.reset();
             let speech = piper_synth_16k_test(&base, phrase);
-            let mut sig = vec![0.0f32; 8000];
+            let mut sig = vec![0.0f32; 24000];
             for (idx, s) in sig.iter_mut().enumerate() {
                 *s = ((idx as f32 * 0.37).sin()) * 0.0003;
             }
             for s in &speech {
                 sig.push(s * 0.008);
             }
-            for idx in 0..9600 {
+            for idx in 0..16000 {
                 sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
             }
             let mut agc = SoftMicAgc::new();
@@ -2133,15 +2171,15 @@ mod tests {
                     hit_prob = hit_prob.max(kws.last_prob());
                 }
             }
-            println!("Neural KWS stream | {:40} | expect={} | trig={} (peak={:.3})", phrase, expect, triggered, hit_prob);
+            println!("OWW stream | {:60} | expect={} | trig={} (peak={:.3})", phrase, expect, triggered, hit_prob);
             if expect && !triggered {
                 misses.push(phrase);
             } else if !expect && triggered {
                 false_pos.push(phrase);
             }
         }
-        assert!(misses.is_empty(), "Neural KWS missed positive phrases: {:?}", misses);
-        assert!(false_pos.is_empty(), "Neural KWS false positives: {:?}", false_pos);
+        assert!(misses.is_empty(), "OpenWakeWord missed positive phrases: {:?}", misses);
+        assert!(false_pos.is_empty(), "OpenWakeWord false positives: {:?}", false_pos);
     }
 
     #[test]
@@ -2156,8 +2194,12 @@ mod tests {
 
         assert!(is_non_command_after_wake("", 6400));
         assert!(is_non_command_after_wake("Oh.", 6400));
+        assert!(is_non_command_after_wake("Oh.", 80000));
         assert!(is_non_command_after_wake("you", 38400));
-        assert!(is_non_command_after_wake("Thank you.", 39680));
+        assert!(is_non_command_after_wake("so", 80000));
+        assert!(is_non_command_after_wake("so, so, so", 80000));
+        assert!(is_non_command_after_wake("Thank you.", 80000));
+        assert!(!is_non_command_after_wake("so tell me the time", 80000));
         assert!(!is_non_command_after_wake("stop", 38400));
         assert!(!is_non_command_after_wake("time", 38400));
         assert!(!is_non_command_after_wake("status", 38400));

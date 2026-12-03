@@ -290,7 +290,7 @@ impl HaClient {
                 }
             }
             if let Some((ts, ref cached)) = guard.summary {
-                if ts.elapsed() < Duration::from_secs(45) {
+                if ts.elapsed() < Duration::from_secs(180) {
                     return cached.clone();
                 }
             }

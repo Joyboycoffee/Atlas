@@ -13,8 +13,8 @@ fn shared_tts_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(500))
-            .timeout(Duration::from_secs(10))
+            .timeout_connect(Duration::from_millis(300))
+            .timeout(Duration::from_secs(8))
             .build()
     })
 }
@@ -286,21 +286,37 @@ fn split_tts_chunks(spoken: &str) -> Vec<String> {
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if matches!(bytes[i], b'.' | b'!' | b'?') {
-            let next_is_space = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
-            let piece_len = i + 1 - start;
-            if next_is_space && piece_len >= 28 {
-                let seg = trimmed[start..=i].trim();
-                if !seg.is_empty() {
-                    parts.push(seg.to_string());
-                }
-                start = i + 1;
-                while start < bytes.len() && bytes[start].is_ascii_whitespace() {
-                    start += 1;
-                }
-                i = start;
-                continue;
+        let b = bytes[i];
+        let next_is_space = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
+        let piece_len = i + 1 - start;
+        let rem_len = bytes.len().saturating_sub(i + 1);
+        let is_sentence_end = matches!(b, b'.' | b'!' | b'?') && next_is_space && piece_len >= 28;
+        // Split an overly long opening clause (>95 chars without sentence punctuation) at a comma/semicolon
+        // so the first audio chunk starts playing fast while later chunks synthesize in parallel.
+        let ahead = &trimmed[start..];
+        let near_sentence_end = ahead
+            .find(". ")
+            .or_else(|| ahead.find("! "))
+            .or_else(|| ahead.find("? "))
+            .map_or(false, |idx| idx < 95);
+        let is_long_first_clause = parts.is_empty()
+            && matches!(b, b',' | b';')
+            && next_is_space
+            && piece_len >= 36
+            && rem_len >= 28
+            && ahead.len() > 95
+            && !near_sentence_end;
+        if is_sentence_end || is_long_first_clause {
+            let seg = trimmed[start..=i].trim();
+            if !seg.is_empty() {
+                parts.push(seg.to_string());
             }
+            start = i + 1;
+            while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+                start += 1;
+            }
+            i = start;
+            continue;
         }
         let ch = trimmed[i..].chars().next().unwrap();
         i += ch.len_utf8();
@@ -651,9 +667,11 @@ pub fn record_command_raw_opts(
     let mut speech_started = false;
     let mut speech_chunks = 0usize;
     let mut silence_chunks = 0usize;
+    let mut resume_streak = 0usize;
+    let mut noise_est = agc.baseline_raw_rms.clamp(0.00025, 0.0085);
+    let mut speech_peak_rms = 0.0f32;
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
-    let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 16);
-    let speech_thresh = (agc.baseline_raw_rms * 1.85).max(0.00110);
+    let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 12);
 
     while Instant::now() < hard_deadline {
         if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {
@@ -670,7 +688,20 @@ pub fn record_command_raw_opts(
         };
 
         let (raw_rms, _) = agc.process_for_kws(&mut raw_chunk);
-        let is_speech = raw_rms > speech_thresh;
+        let onset_thresh = (noise_est * 2.15).max(0.00125);
+        let voice_floor = if speech_chunks >= 3 {
+            (speech_peak_rms * 0.14).clamp(0.00125, 0.0045)
+        } else {
+            0.00125
+        };
+        let continue_thresh = (noise_est * 2.05).max(voice_floor).max(0.00125);
+        let thresh = if speech_started { continue_thresh } else { onset_thresh };
+
+        if !speech_started && raw_rms < onset_thresh * 1.35 {
+            noise_est = (0.88 * noise_est + 0.12 * raw_rms).clamp(0.00025, 0.0085);
+        }
+
+        let is_speech = raw_rms > thresh;
 
         if !speech_started && !is_speech {
             // Rolling 240ms preroll before speech onset
@@ -686,10 +717,29 @@ pub fn record_command_raw_opts(
 
         recorded.extend_from_slice(&raw_chunk);
         if is_speech {
-            speech_started = true;
-            speech_chunks += 1;
-            silence_chunks = 0;
+            speech_peak_rms = speech_peak_rms.max(raw_rms);
+            if !speech_started {
+                speech_started = true;
+                speech_chunks += 1;
+                silence_chunks = 0;
+                resume_streak = 0;
+            } else if silence_chunks == 0 {
+                speech_chunks += 1;
+            } else {
+                // Ignore isolated 80ms clicks/breaths during the 2.00s silence tail;
+                // only sustained resumed speech (>=160ms) or a clear strong syllable resets silence.
+                resume_streak += 1;
+                if resume_streak >= 2 || raw_rms >= continue_thresh * 1.90 {
+                    speech_chunks += resume_streak;
+                    silence_chunks = 0;
+                    resume_streak = 0;
+                }
+            }
         } else if speech_started {
+            resume_streak = 0;
+            if raw_rms < continue_thresh * 0.90 {
+                noise_est = (0.94 * noise_est + 0.06 * raw_rms).clamp(0.00025, 0.0085);
+            }
             silence_chunks += 1;
             // User-required 2.00s (25 x 80ms chunks) of trailing silence before processing
             if silence_chunks >= 25 {
@@ -715,9 +765,34 @@ pub fn record_command_raw_opts(
     Some(recorded)
 }
 
+/// After waiting the full 2.00s end-of-speech window, trim trailing silent chunks down to ~240ms
+/// so STT uploads less audio, transcribes faster, and avoids trailing-silence hallucinations.
+pub fn trim_trailing_silence_for_stt(samples: &[f32]) -> &[f32] {
+    if samples.len() <= 16000 {
+        return samples;
+    }
+    let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    let speech_gate = (peak * 0.075).max(0.018);
+    let chunk_sz = 1280usize; // 80ms @ 16kHz
+    for idx in (0..samples.len()).step_by(chunk_sz).rev() {
+        let end = (idx + chunk_sz).min(samples.len());
+        let slice = &samples[idx..end];
+        let rms = (slice.iter().map(|&x| x * x).sum::<f32>() / slice.len() as f32).sqrt();
+        if rms > speech_gate {
+            let trimmed_end = (end + 3 * chunk_sz).min(samples.len());
+            if trimmed_end >= 4800 {
+                return &samples[..trimmed_end];
+            }
+            break;
+        }
+    }
+    samples
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{split_tts_chunks, SoftMicAgc};
+    use super::{record_command_raw, split_tts_chunks, trim_trailing_silence_for_stt, SoftMicAgc};
+    use std::sync::mpsc;
 
     #[test]
     fn test_soft_mic_2x_boost_and_hpf() {
@@ -750,5 +825,65 @@ mod tests {
         assert_eq!(two.len(), 2);
         assert!(two[0].starts_with("Coming up"));
         assert!(two[1].starts_with("Next is"));
+
+        // Long single sentence without periods splits opening clause early for low-latency first audio
+        let long_clause = split_tts_chunks(
+            "Right now on your desktop PC in Shimla, everything is running smoothly and ready whenever you want to launch something"
+        );
+        assert_eq!(long_clause.len(), 2);
+        assert!(long_clause[0].ends_with(','));
+        assert!(long_clause[0].len() < 75);
+    }
+
+    #[test]
+    fn test_noise_resilient_2s_endpointing_and_stt_trim() {
+        let (tx, rx) = mpsc::sync_channel(128);
+        let mut agc = SoftMicAgc::new();
+        agc.baseline_raw_rms = 0.0006;
+
+        // 8 voiced 1kHz speech chunks (~0.025 raw = ~0.05 boosted RMS)
+        let speech_chunk: Vec<f32> = (0..1280)
+            .map(|i| 0.035 * (2.0 * std::f32::consts::PI * 900.0 * i as f32 / 16000.0).sin())
+            .collect();
+        // Realistic room/fan/bump noise chunks (~0.0016 boosted RMS — previously reset silence_chunks!)
+        let room_noise_chunk: Vec<f32> = (0..1280)
+            .map(|i| 0.0010 * (2.0 * std::f32::consts::PI * 450.0 * i as f32 / 16000.0).sin())
+            .collect();
+        // Isolated 80ms bump
+        let single_blip: Vec<f32> = (0..1280)
+            .map(|i| 0.0024 * (2.0 * std::f32::consts::PI * 600.0 * i as f32 / 16000.0).sin())
+            .collect();
+
+        for _ in 0..8 {
+            tx.send(speech_chunk.clone()).unwrap();
+        }
+        // 25 trailing room-noise chunks with isolated 80ms bumps at idx 5 and 18 must STILL finish right at ~2s
+        for i in 0..28 {
+            if i == 5 || i == 18 {
+                tx.send(single_blip.clone()).unwrap();
+            } else {
+                tx.send(room_noise_chunk.clone()).unwrap();
+            }
+        }
+        // Extra chunks that must NEVER be consumed (no 14s stall!)
+        for _ in 0..40 {
+            tx.send(room_noise_chunk.clone()).unwrap();
+        }
+
+        let rec = record_command_raw(&rx, &mut agc).expect("should finish cleanly after ~2s silence");
+        assert!(
+            rec.len() <= 38 * 1280,
+            "Room noise delayed end-of-speech beyond 2s window: len={}",
+            rec.len()
+        );
+
+        let trimmed = trim_trailing_silence_for_stt(&rec);
+        assert!(
+            trimmed.len() <= 14 * 1280,
+            "STT trim should cut >1.5s of dead tail: trimmed={} full={}",
+            trimmed.len(),
+            rec.len()
+        );
+        assert!(trimmed.len() >= 8 * 1280);
     }
 }

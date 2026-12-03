@@ -959,7 +959,7 @@ fn nectar_app_windows_available() -> bool {
     false
 }
 
-fn open_phone_app(target: &str) -> String {
+fn open_phone_app_opts(target: &str, mirror_on_pc: bool) -> String {
     let low = target.trim().to_ascii_lowercase();
     if low == "mirror" || low == "phone screen" || low == "screen" || low == "phone" {
         return match nectar_agent_do_with_timeout("mirror.open", None, Duration::from_millis(1800)) {
@@ -968,39 +968,47 @@ fn open_phone_app(target: &str) -> String {
         };
     }
 
-    // 1. Direct real-phone ADB launch opens native apps directly on your phone screen (never clicks/links).
-    if let Ok(msg) = adb_open_app(target) {
-        return msg;
+    // 1. Unless user explicitly requested a PC NectarLink mirror window, try physical phone ADB launch first.
+    if !mirror_on_pc {
+        if let Ok(msg) = adb_open_app(target) {
+            return msg;
+        }
     }
 
-    // 2. NectarLink Elevated App Windows opens apps directly via NectarLink (without sending web links like wa.me).
-    if nectar_app_windows_available() {
+    // 2. NectarLink mirror.open ONLY streams the app inside a PC window (never opens on phone screen).
+    if mirror_on_pc && nectar_app_windows_available() {
         if let Ok(v) = nectar_agent_do_with_timeout("mirror.apps", None, Duration::from_millis(3500)) {
             if let Some((app_name, pkg)) = find_mirror_app(&v, &low) {
                 return match nectar_agent_do_with_timeout("mirror.open", Some(json!({"app": pkg})), Duration::from_millis(1800)) {
-                    Ok(_) => format!("Opening {} via Nectar Link app window.", app_name),
+                    Ok(_) => format!("Opening {} in a Nectar Link mirror window on your PC.", app_name),
                     Err(e) => format_nectar_error_for_user(&format!("opening {}", app_name), &e),
                 };
             }
         }
         if let Some(pkg) = known_android_package(&low) {
             return match nectar_agent_do_with_timeout("mirror.open", Some(json!({"app": pkg})), Duration::from_millis(1800)) {
-                Ok(_) => format!("Opening {} via Nectar Link app window.", target),
+                Ok(_) => format!("Opening {} in a Nectar Link mirror window on your PC.", target),
                 Err(e) => format_nectar_error_for_user(&format!("opening {}", target), &e),
             };
         }
     }
 
     // 3. Only send link.open when the user actually asked for an explicit web URL/domain (never map WhatsApp -> wa.me!).
-    if let Some(url) = is_explicit_web_url(&low) {
-        return match nectar_agent_do_with_timeout("link.open", Some(json!({"url": url})), Duration::from_millis(1800)) {
-            Ok(_) => format!("Sent link {} to open on your phone via Nectar Link.", url),
-            Err(e) => format_nectar_error_for_user(&format!("opening {}", url), &e),
-        };
+    if !mirror_on_pc {
+        if let Some(url) = is_explicit_web_url(&low) {
+            return match nectar_agent_do_with_timeout("link.open", Some(json!({"url": url})), Duration::from_millis(1800)) {
+                Ok(_) => format!("Sent link {} to open on your phone via Nectar Link.", url),
+                Err(e) => format_nectar_error_for_user(&format!("opening {}", url), &e),
+            };
+        }
+        return format!(
+            "I can't open {} directly on your phone's screen through Nectar Link alone because Nectar Link only opens apps inside a mirror window on this PC. Plug in USB with debugging to launch it on the phone screen itself, or say mirror {} on PC.",
+            target, target
+        );
     }
 
     format!(
-        "I couldn't open {} directly on your phone because Nectar Link Elevated app-window mode is currently locked and no USB phone connection is active, so I skipped sending a clickable web link. Unlock Elevated mode in Nectar Link on your phone or plug in USB to open apps directly.",
+        "I couldn't mirror {} on your PC because Nectar Link Elevated app-window mode is currently locked. Unlock Elevated mode in Nectar Link on your phone first.",
         target
     )
 }
@@ -1222,13 +1230,24 @@ pub enum NectarQuery {
     AllDeviceStats,
     OpenPhoneApp {
         target: String,
+        mirror_on_pc: bool,
     },
     ReadClipboard,
 }
 
 fn extract_phone_app_target(norm: &str) -> Option<String> {
     let padded = format!(" {} ", norm);
-    let triggers = [" on my phone", " on the phone", " on phone"];
+    let triggers = [
+        " on my phone",
+        " on the phone",
+        " on phone",
+        " in a nectar link window",
+        " in nectar link window",
+        " in nectar link",
+        " in nectarlink",
+        " on pc",
+        " on my pc",
+    ];
     let mut trimmed = norm.to_string();
     for tr in triggers {
         if let Some(pos) = trimmed.find(tr) {
@@ -1236,12 +1255,14 @@ fn extract_phone_app_target(norm: &str) -> Option<String> {
             break;
         }
     }
-    for verb in ["open ", "launch ", "start "] {
+    for verb in ["open ", "launch ", "start ", "mirror "] {
         if let Some(pos) = trimmed.find(verb) {
             let rest = trimmed[pos + verb.len()..].trim();
             let clean = rest
                 .trim_start_matches("the ")
                 .trim_start_matches("my ")
+                .trim_end_matches(" mirror")
+                .trim_end_matches(" window")
                 .trim_end_matches(" app")
                 .trim();
             if !clean.is_empty() {
@@ -1288,12 +1309,21 @@ pub fn detect_nectar_intent(text: &str) -> Option<NectarQuery> {
         return Some(NectarQuery::ReadClipboard);
     }
 
-    // Open apps / links / mirror screen on the phone
-    if (padded.contains(" on my phone ") || padded.contains(" on the phone ") || padded.contains(" on phone ") || padded.contains(" mirror my phone ") || padded.contains(" open phone screen "))
+    // Open apps / links on the physical phone vs explicit PC NectarLink mirror window
+    let wants_pc_mirror = padded.contains(" mirror ")
+        || padded.contains(" phone screen ")
+        || padded.contains(" mirror window ")
+        || padded.contains(" nectar link window ")
+        || padded.contains(" nectarlink window ");
+    if (padded.contains(" on my phone ") || padded.contains(" on the phone ") || padded.contains(" on phone ") || wants_pc_mirror || padded.contains(" open phone screen "))
         && (padded.contains(" open ") || padded.contains(" launch ") || padded.contains(" start ") || padded.contains(" mirror "))
     {
         if let Some(target) = extract_phone_app_target(&norm) {
-            return Some(NectarQuery::OpenPhoneApp { target });
+            let is_screen = target == "mirror";
+            return Some(NectarQuery::OpenPhoneApp {
+                target,
+                mirror_on_pc: wants_pc_mirror || is_screen,
+            });
         }
     }
 
@@ -1314,10 +1344,24 @@ pub fn detect_nectar_intent(text: &str) -> Option<NectarQuery> {
         return Some(NectarQuery::PhoneStats);
     }
 
-    if padded.contains(" nectar link ") || padded.contains(" nectarlink ") || padded.contains(" phone battery ") || padded.contains(" phone connected ") || padded.contains(" phone online ") {
-        if !padded.contains(" notification") && !padded.contains(" message") && !padded.contains(" sms") {
-            return Some(NectarQuery::DeviceStatus);
-        }
+    let status_question = asks_stats
+        || padded.contains(" connected ")
+        || padded.contains(" online ")
+        || padded.contains(" offline ")
+        || padded.contains(" paired ")
+        || padded.contains(" check ")
+        || padded.contains(" reachable ")
+        || padded.contains(" how is ");
+    let mentions_nectar = padded.contains(" nectar link ") || padded.contains(" nectarlink ");
+    if ((mentions_nectar && (status_question || norm.split_whitespace().count() <= 4))
+        || padded.contains(" phone battery ")
+        || padded.contains(" phone connected ")
+        || padded.contains(" phone online "))
+        && !padded.contains(" notification")
+        && !padded.contains(" message")
+        && !padded.contains(" sms")
+    {
+        return Some(NectarQuery::DeviceStatus);
     }
 
     let wants_notif = padded.contains(" notification")
@@ -1350,7 +1394,7 @@ pub fn handle_nectar_query_local(query: NectarQuery) -> (String, bool) {
     match query {
         NectarQuery::PhoneStats => return (phone_full_stats_sentence(cfg.as_ref()), false),
         NectarQuery::AllDeviceStats => return (all_device_stats_sentence(cfg.as_ref()), false),
-        NectarQuery::OpenPhoneApp { target } => return (open_phone_app(&target), false),
+        NectarQuery::OpenPhoneApp { target, mirror_on_pc } => return (open_phone_app_opts(&target, mirror_on_pc), false),
         _ => {}
     }
     let Some(ref c) = cfg else {
@@ -1535,7 +1579,11 @@ pub fn handle_nectar_tool(action: &str, app_filter: Option<&str>) -> (String, bo
         "all_stats" | "all_device_stats" | "device_stats" => handle_nectar_query_local(NectarQuery::AllDeviceStats),
         "open_phone_app" | "open_app_on_phone" => {
             let tgt = app_filter.unwrap_or("mirror").to_string();
-            handle_nectar_query_local(NectarQuery::OpenPhoneApp { target: tgt })
+            let mirror = tgt.eq_ignore_ascii_case("mirror");
+            handle_nectar_query_local(NectarQuery::OpenPhoneApp {
+                target: tgt,
+                mirror_on_pc: mirror,
+            })
         }
         "read_clipboard" | "clipboard" => handle_nectar_query_local(NectarQuery::ReadClipboard),
         "read_pc_notifications" | "windows_notifications" => handle_nectar_query_local(
@@ -1700,7 +1748,7 @@ impl PhoneBatteryMonitor {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_emulator_adb_line, is_explicit_web_url, open_phone_app, PhoneBatteryMonitor};
+    use super::{is_emulator_adb_line, is_explicit_web_url, open_phone_app_opts, PhoneBatteryMonitor};
 
     #[test]
     fn test_phone_app_launch_never_fakes_wa_me_links() {
@@ -1713,8 +1761,31 @@ mod tests {
             unreachable!();
         }
         // In test cfg, nectar_app_windows_available() is false -> must never emit "wa.me" or web link message for WhatsApp
-        let res = open_phone_app("whatsapp");
-        assert!(!res.contains("wa.me") && !res.contains("Sent whatsapp"));
+        let res = open_phone_app_opts("whatsapp", false);
+        assert!(!res.contains("wa.me") && !res.contains("Sent whatsapp") && !res.contains("Opening whatsapp"));
+
+        assert_eq!(
+            super::detect_nectar_intent("Can you open WhatsApp on my phone?"),
+            Some(super::NectarQuery::OpenPhoneApp {
+                target: "whatsapp".to_string(),
+                mirror_on_pc: false,
+            })
+        );
+        assert_eq!(
+            super::detect_nectar_intent("mirror WhatsApp in nectar link window"),
+            Some(super::NectarQuery::OpenPhoneApp {
+                target: "whatsapp".to_string(),
+                mirror_on_pc: true,
+            })
+        );
+        assert_eq!(
+            super::detect_nectar_intent("PC on NectarLink from my phone but what I meant was"),
+            None
+        );
+        assert_eq!(
+            super::detect_nectar_intent("Check NectarLink status"),
+            Some(super::NectarQuery::DeviceStatus)
+        );
     }
 
     #[test]

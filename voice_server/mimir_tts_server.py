@@ -23,6 +23,20 @@ import torch
 import torch.nn.functional as F
 
 torch.set_num_threads(2)
+
+def _all_hf_models_cached() -> bool:
+    hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+    required = [
+        "models--hexgrad--Kokoro-82M",
+        "models--lengyue233--content-vec-best",
+        "models--safe-models--RMVPE",
+    ]
+    return all(os.path.isdir(os.path.join(hub, name)) for name in required)
+
+if _all_hf_models_cached():
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
 from huggingface_hub import hf_hub_download
 from kokoro import KPipeline
 from safetensors.torch import load_file

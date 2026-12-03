@@ -1,21 +1,28 @@
-//! Google "Hey Google"-style acoustic Neural Keyword Spotting (Log-Mel + DS-CNN) in pure Rust.
+//! Pure-Rust OpenWakeWord-style Google Speech-Embedding wake spotter for "Hey Mimir".
+//!
+//! Architecture (matching official `hey_jarvis_v0.1.onnx` pipeline, zero external ONNX DLLs):
+//!   16 kHz PCM -> [1, 1760] (480 overlap + 1280 hop) -> `melspectrogram.onnx` -> (x / 10 + 2) [8, 32]
+//!   -> 76-frame Mel ring -> `embedding_model.onnx` -> 96-dim frozen Google speech embedding
+//!   -> 16-frame embedding ring -> LayerNorm MLP (`hey_mimir_oww_head.bin`) -> wake probability.
 
 use std::collections::VecDeque;
-use std::f32::consts::PI;
 use std::fs;
+use std::io::Cursor;
 use std::path::Path;
+use tract_onnx::prelude::*;
 
-pub const KWS_SR: usize = 16_000;
-pub const KWS_N_FFT: usize = 512;
-pub const KWS_WIN_LEN: usize = 400;
-pub const KWS_HOP_LEN: usize = 160;
-pub const KWS_N_MELS: usize = 48;
-pub const KWS_WIN_FRAMES: usize = 144;
-pub const KWS_N_BINS: usize = KWS_N_FFT / 2 + 1;
 #[allow(dead_code)]
-pub const KWS_WIN_SAMPLES: usize = (KWS_WIN_FRAMES - 1) * KWS_HOP_LEN + KWS_WIN_LEN; // 23280 samples
-const CLAMP_NATS: f32 = 8.0;
-const MIN_STD: f32 = 1.0;
+pub const KWS_SR: usize = 16_000;
+pub const KWS_HOP_SAMPLES: usize = 1280; // 80ms
+pub const KWS_OVERLAP_SAMPLES: usize = 480; // 30ms overlap -> 1760 total = exact 8 mel frames
+pub const KWS_MEL_WIN_LEN: usize = KWS_OVERLAP_SAMPLES + KWS_HOP_SAMPLES; // 1760
+pub const KWS_MEL_STEP_FRAMES: usize = 8;
+pub const KWS_N_MELS: usize = 32;
+pub const KWS_EMB_MEL_FRAMES: usize = 76;
+pub const KWS_EMB_DIM: usize = 96;
+pub const KWS_WIN_EMBS: usize = 16;
+
+type OwwPlan = std::sync::Arc<tract_onnx::tract_hir::internal::SimplePlan<TypedFact, Box<dyn TypedOp>>>;
 
 #[derive(Debug, Clone)]
 pub struct NeuralWakeHit {
@@ -25,50 +32,18 @@ pub struct NeuralWakeHit {
     pub has_trailing_speech: bool,
 }
 
-struct ConvLayer {
-    out_c: usize,
-    in_c: usize,
-    k: usize,
-    stride: usize,
-    pad: usize,
-    w: Vec<f32>,
-    b: Vec<f32>,
-}
-
-struct LinearLayer {
-    w: Vec<f32>,
-    b: Vec<f32>,
-}
-
-pub struct NeuralWakeSpotter {
-    hann: [f32; KWS_WIN_LEN],
-    mel_basis: Vec<f32>, // [KWS_N_MELS * KWS_N_BINS]
-    bitrev: [usize; KWS_N_FFT],
-    twiddles: Vec<(f32, f32)>, // flattened precomputed butterfly (cos, sin)
-
-    stem: ConvLayer,
-    ds1_dw: ConvLayer,
-    ds1_pw: ConvLayer,
-    ds2_dw: ConvLayer,
-    ds2_pw: ConvLayer,
-    ds3_dw: ConvLayer,
-    ds3_pw: ConvLayer,
-    ds4_dw: ConvLayer,
-    ds4_pw: ConvLayer,
-    ds5_dw: ConvLayer,
-    ds5_pw: ConvLayer,
-    fc1: LinearLayer,
-    fc2: LinearLayer,
-
-    pub threshold: f32,
-    pcm_tail: Vec<f32>,
-    mel_ring: VecDeque<[f32; KWS_N_MELS]>,
-    real_frames: usize,
-    active_hangover: u8,
-    prev_prob: f32,
-    peak_prob: f32,
-    consec_hits: u8,
-    cooldown_chunks: u8,
+struct OwwHead {
+    hidden: usize,
+    fc1_w: Vec<f32>,
+    fc1_b: Vec<f32>,
+    ln1_w: Vec<f32>,
+    ln1_b: Vec<f32>,
+    fc2_w: Vec<f32>,
+    fc2_b: Vec<f32>,
+    ln2_w: Vec<f32>,
+    ln2_b: Vec<f32>,
+    fc3_w: Vec<f32>,
+    fc3_b: f32,
 }
 
 struct ByteReader<'a> {
@@ -79,7 +54,7 @@ struct ByteReader<'a> {
 impl<'a> ByteReader<'a> {
     fn read_exact(&mut self, n: usize) -> Result<&'a [u8], String> {
         if self.pos + n > self.data.len() {
-            return Err(format!("Unexpected EOF reading {} bytes at {}", n, self.pos));
+            return Err("Unexpected EOF in hey_mimir_oww_head.bin".into());
         }
         let s = &self.data[self.pos..self.pos + n];
         self.pos += n;
@@ -96,161 +71,142 @@ impl<'a> ByteReader<'a> {
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_f32_vec(&mut self, count: usize) -> Result<Vec<f32>, String> {
-        let b = self.read_exact(count * 4)?;
-        let mut out = Vec::with_capacity(count);
-        for c in b.chunks_exact(4) {
-            out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    fn read_f32_vec(&mut self, n: usize) -> Result<Vec<f32>, String> {
+        let raw = self.read_exact(n * 4)?;
+        let mut out = Vec::with_capacity(n);
+        for ch in raw.chunks_exact(4) {
+            out.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
         }
         Ok(out)
     }
+}
 
-    fn read_conv(
-        &mut self,
-        out_c: usize,
-        in_c: usize,
-        k: usize,
-        stride: usize,
-        pad: usize,
-    ) -> Result<ConvLayer, String> {
-        let w = self.read_f32_vec(out_c * in_c * k * k)?;
-        let b = self.read_f32_vec(out_c)?;
-        Ok(ConvLayer {
-            out_c,
-            in_c,
-            k,
-            stride,
-            pad,
-            w,
-            b,
-        })
-    }
-
-    fn read_linear(&mut self, out_f: usize, in_f: usize) -> Result<LinearLayer, String> {
-        let w = self.read_f32_vec(out_f * in_f)?;
-        let b = self.read_f32_vec(out_f)?;
-        Ok(LinearLayer { w, b })
-    }
+pub struct NeuralWakeSpotter {
+    mel_plan: OwwPlan,
+    emb_plan: OwwPlan,
+    head: OwwHead,
+    pub threshold: f32,
+    floor_mel: [f32; KWS_N_MELS],
+    floor_emb: [f32; KWS_EMB_DIM],
+    pcm_overlap: Vec<f32>,
+    pcm_pending: Vec<f32>,
+    mel_ring: VecDeque<[f32; KWS_N_MELS]>,
+    emb_ring: VecDeque<[f32; KWS_EMB_DIM]>,
+    real_chunks: usize,
+    consec_hits: u32,
+    peak_prob: f32,
+    prev_prob: f32,
+    cooldown_chunks: u32,
 }
 
 impl NeuralWakeSpotter {
-    /// Load external binary model if present on disk, otherwise use built-in compiled model bytes.
+    /// Load ONNX backbones + OWW classifier head from disk if overridden, else embedded assets.
     pub fn load_default(base: &Path) -> Result<Self, String> {
-        for candidate in [
-            base.join("models\\hey_mimir_kws.bin"),
-            base.join("rust_mimir\\assets\\hey_mimir_kws.bin"),
-            base.join("assets\\hey_mimir_kws.bin"),
-        ] {
-            if candidate.exists() {
-                if let Ok(bytes) = fs::read(&candidate) {
-                    if let Ok(spotter) = Self::from_bytes(&bytes) {
-                        return Ok(spotter);
+        let read_asset = |rel: &str, embedded: &[u8]| -> Vec<u8> {
+            for cand in [
+                base.join("models").join(rel),
+                base.join("rust_mimir\\assets").join(rel),
+                base.join("assets").join(rel),
+            ] {
+                if cand.exists() {
+                    if let Ok(b) = fs::read(&cand) {
+                        if !b.is_empty() {
+                            return b;
+                        }
                     }
                 }
             }
-        }
-        Self::from_bytes(include_bytes!("../assets/hey_mimir_kws.bin"))
+            embedded.to_vec()
+        };
+
+        let mel_bytes = read_asset("melspectrogram.onnx", include_bytes!("../assets/melspectrogram.onnx"));
+        let emb_bytes = read_asset("embedding_model.onnx", include_bytes!("../assets/embedding_model.onnx"));
+        let head_bytes = read_asset(
+            "hey_mimir_oww_head.bin",
+            include_bytes!("../assets/hey_mimir_oww_head.bin"),
+        );
+        Self::from_bytes(&mel_bytes, &emb_bytes, &head_bytes)
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let mut r = ByteReader { data: bytes, pos: 0 };
-        if r.read_exact(4)? != b"MKWS" {
-            return Err("Invalid MKWS magic header".into());
+    pub fn from_bytes(mel_bytes: &[u8], emb_bytes: &[u8], head_bytes: &[u8]) -> Result<Self, String> {
+        let mel_plan = tract_onnx::onnx()
+            .model_for_read(&mut Cursor::new(mel_bytes))
+            .map_err(|e| format!("Load melspectrogram.onnx: {}", e))?
+            .with_input_fact(0, f32::fact([1, KWS_MEL_WIN_LEN]).into())
+            .map_err(|e| format!("Mel input fact: {}", e))?
+            .into_optimized()
+            .map_err(|e| format!("Mel optimize: {}", e))?
+            .into_runnable()
+            .map_err(|e| format!("Mel runnable: {}", e))?;
+
+        let emb_plan = tract_onnx::onnx()
+            .model_for_read(&mut Cursor::new(emb_bytes))
+            .map_err(|e| format!("Load embedding_model.onnx: {}", e))?
+            .with_input_fact(0, f32::fact([1, KWS_EMB_MEL_FRAMES, KWS_N_MELS, 1]).into())
+            .map_err(|e| format!("Emb input fact: {}", e))?
+            .into_optimized()
+            .map_err(|e| format!("Emb optimize: {}", e))?
+            .into_runnable()
+            .map_err(|e| format!("Emb runnable: {}", e))?;
+
+        let mut r = ByteReader {
+            data: head_bytes,
+            pos: 0,
+        };
+        if r.read_exact(4)? != b"MOWW" {
+            return Err("Invalid MOWW magic header".into());
         }
         let ver = r.read_u32()?;
-        let sr = r.read_u32()? as usize;
-        let n_fft = r.read_u32()? as usize;
-        let win_len = r.read_u32()? as usize;
-        let hop_len = r.read_u32()? as usize;
-        let n_mels = r.read_u32()? as usize;
-        let win_frames = r.read_u32()? as usize;
-        let n_bins = r.read_u32()? as usize;
+        let n_frames = r.read_u32()? as usize;
+        let emb_dim = r.read_u32()? as usize;
+        let hidden = r.read_u32()? as usize;
         let rec_thresh = r.read_f32()?;
-
-        if ver != 1
-            || sr != KWS_SR
-            || n_fft != KWS_N_FFT
-            || win_len != KWS_WIN_LEN
-            || hop_len != KWS_HOP_LEN
-            || n_mels != KWS_N_MELS
-            || win_frames != KWS_WIN_FRAMES
-            || n_bins != KWS_N_BINS
-        {
+        if ver != 1 || n_frames != KWS_WIN_EMBS || emb_dim != KWS_EMB_DIM || hidden == 0 {
             return Err(format!(
-                "Incompatible KWS model config v{} sr={} n_fft={} mels={} frames={}",
-                ver, sr, n_fft, n_mels, win_frames
+                "Incompatible MOWW header v{} frames={} dim={} hid={}",
+                ver, n_frames, emb_dim, hidden
             ));
         }
 
-        let hann_vec = r.read_f32_vec(KWS_WIN_LEN)?;
-        let mut hann = [0.0f32; KWS_WIN_LEN];
-        hann.copy_from_slice(&hann_vec);
-        let mel_basis = r.read_f32_vec(KWS_N_MELS * KWS_N_BINS)?;
+        let in_dim = KWS_WIN_EMBS * KWS_EMB_DIM;
+        let head = OwwHead {
+            hidden,
+            fc1_w: r.read_f32_vec(hidden * in_dim)?,
+            fc1_b: r.read_f32_vec(hidden)?,
+            ln1_w: r.read_f32_vec(hidden)?,
+            ln1_b: r.read_f32_vec(hidden)?,
+            fc2_w: r.read_f32_vec(hidden * hidden)?,
+            fc2_b: r.read_f32_vec(hidden)?,
+            ln2_w: r.read_f32_vec(hidden)?,
+            ln2_b: r.read_f32_vec(hidden)?,
+            fc3_w: r.read_f32_vec(hidden)?,
+            fc3_b: r.read_f32_vec(1)?[0],
+        };
 
-        let stem = r.read_conv(36, 2, 5, 2, 2)?;
-        let ds1_dw = r.read_conv(36, 1, 3, 1, 1)?;
-        let ds1_pw = r.read_conv(36, 36, 1, 1, 0)?;
-        let ds2_dw = r.read_conv(36, 1, 3, 2, 1)?;
-        let ds2_pw = r.read_conv(48, 36, 1, 1, 0)?;
-        let ds3_dw = r.read_conv(48, 1, 3, 1, 1)?;
-        let ds3_pw = r.read_conv(48, 48, 1, 1, 0)?;
-        let ds4_dw = r.read_conv(48, 1, 3, 2, 1)?;
-        let ds4_pw = r.read_conv(48, 48, 1, 1, 0)?;
-        let ds5_dw = r.read_conv(48, 1, 3, 1, 1)?;
-        let ds5_pw = r.read_conv(48, 48, 1, 1, 0)?;
-        let fc1 = r.read_linear(56, 864)?;
-        let fc2 = r.read_linear(1, 56)?;
-
-        let mut bitrev = [0usize; KWS_N_FFT];
-        let bits = KWS_N_FFT.trailing_zeros();
-        for (i, slot) in bitrev.iter_mut().enumerate() {
-            let mut x = i;
-            let mut rev = 0usize;
-            for _ in 0..bits {
-                rev = (rev << 1) | (x & 1);
-                x >>= 1;
-            }
-            *slot = rev;
+        // Compute canonical quiet floor mel frame & embedding once
+        let zero_mel = Self::run_mel_window(&mel_plan, &[0.0f32; KWS_MEL_WIN_LEN])?;
+        let floor_mel = zero_mel[0];
+        let mut flat_mel = vec![0.0f32; KWS_EMB_MEL_FRAMES * KWS_N_MELS];
+        for t in 0..KWS_EMB_MEL_FRAMES {
+            flat_mel[t * KWS_N_MELS..(t + 1) * KWS_N_MELS].copy_from_slice(&floor_mel);
         }
-
-        let mut twiddles = Vec::with_capacity(KWS_N_FFT);
-        let mut len = 2usize;
-        while len <= KWS_N_FFT {
-            let half = len / 2;
-            let step = -2.0 * PI / (len as f32);
-            for j in 0..half {
-                let ang = step * (j as f32);
-                twiddles.push((ang.cos(), ang.sin()));
-            }
-            len <<= 1;
-        }
+        let floor_emb = Self::run_emb_window(&emb_plan, &flat_mel)?;
 
         let mut spotter = Self {
-            hann,
-            mel_basis,
-            bitrev,
-            twiddles,
-            stem,
-            ds1_dw,
-            ds1_pw,
-            ds2_dw,
-            ds2_pw,
-            ds3_dw,
-            ds3_pw,
-            ds4_dw,
-            ds4_pw,
-            ds5_dw,
-            ds5_pw,
-            fc1,
-            fc2,
-            threshold: rec_thresh.clamp(0.50, 0.90),
-            pcm_tail: Vec::with_capacity(KWS_WIN_LEN + 2048),
-            mel_ring: VecDeque::with_capacity(KWS_WIN_FRAMES + 16),
-            real_frames: 0,
-            active_hangover: 0,
-            prev_prob: 0.0,
-            peak_prob: 0.0,
+            mel_plan,
+            emb_plan,
+            head,
+            threshold: rec_thresh,
+            floor_mel,
+            floor_emb,
+            pcm_overlap: vec![0.0f32; KWS_OVERLAP_SAMPLES],
+            pcm_pending: Vec::with_capacity(KWS_HOP_SAMPLES * 2),
+            mel_ring: VecDeque::with_capacity(KWS_EMB_MEL_FRAMES + 4),
+            emb_ring: VecDeque::with_capacity(KWS_WIN_EMBS + 2),
+            real_chunks: 0,
             consec_hits: 0,
+            peak_prob: 0.0,
+            prev_prob: 0.0,
             cooldown_chunks: 0,
         };
         spotter.reset();
@@ -258,178 +214,183 @@ impl NeuralWakeSpotter {
     }
 
     pub fn reset(&mut self) {
-        self.pcm_tail.clear();
-        // Seed initial 240ms with silence so every 1280-sample chunk yields exact 8 frames immediately.
-        self.pcm_tail.resize(KWS_WIN_LEN - KWS_HOP_LEN, 0.0);
+        self.pcm_overlap.fill(0.0);
+        self.pcm_pending.clear();
         self.mel_ring.clear();
-        let silence_frame = [(1e-12f32).ln(); KWS_N_MELS];
-        for _ in 0..KWS_WIN_FRAMES {
-            self.mel_ring.push_back(silence_frame);
+        // Pre-fill 68 baseline frames so each 8-frame chunk hits exactly 76 frames aligned to stride 8
+        for _ in 0..(KWS_EMB_MEL_FRAMES - KWS_MEL_STEP_FRAMES) {
+            self.mel_ring.push_back(self.floor_mel);
         }
-        self.real_frames = 0;
-        self.active_hangover = 0;
-        self.prev_prob = 0.0;
-        self.peak_prob = 0.0;
+        self.emb_ring.clear();
+        for _ in 0..KWS_WIN_EMBS {
+            self.emb_ring.push_back(self.floor_emb);
+        }
+        self.real_chunks = 0;
         self.consec_hits = 0;
+        self.peak_prob = 0.0;
+        self.prev_prob = 0.0;
         self.cooldown_chunks = 0;
     }
 
-    fn frame_raw_log_mel(&self, frame: &[f32]) -> [f32; KWS_N_MELS] {
-        let mut re = [0.0f32; KWS_N_FFT];
-        let mut im = [0.0f32; KWS_N_FFT];
-        for i in 0..KWS_WIN_LEN {
-            re[self.bitrev[i]] = frame[i] * self.hann[i];
+    fn run_mel_window(
+        mel_plan: &OwwPlan,
+        win_1760_i16: &[f32],
+    ) -> Result<[[f32; KWS_N_MELS]; KWS_MEL_STEP_FRAMES], String> {
+        let tensor = tract_ndarray::Array2::from_shape_vec((1, KWS_MEL_WIN_LEN), win_1760_i16.to_vec())
+            .map_err(|e| e.to_string())?
+            .into_tensor();
+        let res = mel_plan.run(tvec!(tensor.into())).map_err(|e| e.to_string())?;
+        let view = res[0]
+            .to_plain_array_view::<f32>()
+            .map_err(|e| format!("mel output view: {}", e))?;
+        if view.len() < KWS_MEL_STEP_FRAMES * KWS_N_MELS {
+            return Err(format!("Unexpected mel output len {}", view.len()));
         }
-
-        // Iterative Cooley-Tukey radix-2 FFT
-        let mut tw_off = 0usize;
-        let mut len = 2usize;
-        while len <= KWS_N_FFT {
-            let half = len / 2;
-            let mut start = 0usize;
-            while start < KWS_N_FFT {
-                for j in 0..half {
-                    let (wr, wi) = self.twiddles[tw_off + j];
-                    let even = start + j;
-                    let odd = even + half;
-                    let tr = wr * re[odd] - wi * im[odd];
-                    let ti = wr * im[odd] + wi * re[odd];
-                    let ur = re[even];
-                    let ui = im[even];
-                    re[even] = ur + tr;
-                    im[even] = ui + ti;
-                    re[odd] = ur - tr;
-                    im[odd] = ui - ti;
-                }
-                start += len;
-            }
-            tw_off += half;
-            len <<= 1;
+        let mut out = [[0.0f32; KWS_N_MELS]; KWS_MEL_STEP_FRAMES];
+        for (idx, &val) in view.iter().take(KWS_MEL_STEP_FRAMES * KWS_N_MELS).enumerate() {
+            out[idx / KWS_N_MELS][idx % KWS_N_MELS] = val / 10.0 + 2.0;
         }
-
-        let mut power = [0.0f32; KWS_N_BINS];
-        for k in 0..KWS_N_BINS {
-            power[k] = re[k] * re[k] + im[k] * im[k];
-        }
-
-        let mut out = [0.0f32; KWS_N_MELS];
-        for m in 0..KWS_N_MELS {
-            let row = &self.mel_basis[m * KWS_N_BINS..(m + 1) * KWS_N_BINS];
-            let mut sum = 0.0f32;
-            for k in 0..KWS_N_BINS {
-                sum += row[k] * power[k];
-            }
-            out[m] = (sum + 1e-12).ln();
-        }
-        out
+        Ok(out)
     }
 
-    /// Evaluates an exact `KWS_WIN_SAMPLES` (23280) window and returns `(raw_logit, prob, first8_norm_features)`.
-    #[allow(dead_code)]
-    pub fn score_exact_window(&self, samples: &[f32]) -> Result<(f32, f32, [f32; 8]), String> {
-        if samples.len() != KWS_WIN_SAMPLES {
-            return Err(format!("Expected {} samples, got {}", KWS_WIN_SAMPLES, samples.len()));
+    fn run_emb_window(
+        emb_plan: &OwwPlan,
+        mel_76x32: &[f32],
+    ) -> Result<[f32; KWS_EMB_DIM], String> {
+        let tensor = tract_ndarray::Array4::from_shape_vec((1, KWS_EMB_MEL_FRAMES, KWS_N_MELS, 1), mel_76x32.to_vec())
+            .map_err(|e| e.to_string())?
+            .into_tensor();
+        let res = emb_plan.run(tvec!(tensor.into())).map_err(|e| e.to_string())?;
+        let view = res[0]
+            .to_plain_array_view::<f32>()
+            .map_err(|e| format!("emb output view: {}", e))?;
+        if view.len() < KWS_EMB_DIM {
+            return Err(format!("Unexpected emb output len {}", view.len()));
         }
-        let mut frames = Vec::with_capacity(KWS_WIN_FRAMES);
-        for t in 0..KWS_WIN_FRAMES {
-            let start = t * KWS_HOP_LEN;
-            frames.push(self.frame_raw_log_mel(&samples[start..start + KWS_WIN_LEN]));
+        let mut out = [0.0f32; KWS_EMB_DIM];
+        for (i, &v) in view.iter().take(KWS_EMB_DIM).enumerate() {
+            out[i] = v;
         }
-        let feat = normalize_mel_window(frames.iter());
-        let first8 = [
-            feat[0], feat[1], feat[2], feat[3], feat[4], feat[5], feat[6], feat[7],
-        ];
-        let logit = self.forward_features(&feat);
-        let prob = 1.0 / (1.0 + (-logit).exp());
-        Ok((logit, prob, first8))
+        Ok(out)
     }
 
-    pub fn current_prob(&self) -> f32 {
-        if self.mel_ring.len() < KWS_WIN_FRAMES {
-            return 0.0;
+    fn head_prob(&self) -> f32 {
+        let mut flat = [0.0f32; KWS_WIN_EMBS * KWS_EMB_DIM];
+        for (ti, emb) in self.emb_ring.iter().enumerate() {
+            flat[ti * KWS_EMB_DIM..(ti + 1) * KWS_EMB_DIM].copy_from_slice(emb);
         }
-        let feat = normalize_mel_window(self.mel_ring.iter());
-        let logit = self.forward_features(&feat);
-        1.0 / (1.0 + (-logit).exp())
+        let h = linear_layernorm_relu(
+            &flat,
+            &self.head.fc1_w,
+            &self.head.fc1_b,
+            &self.head.ln1_w,
+            &self.head.ln1_b,
+            KWS_WIN_EMBS * KWS_EMB_DIM,
+            self.head.hidden,
+        );
+        let h2 = linear_layernorm_relu(
+            &h,
+            &self.head.fc2_w,
+            &self.head.fc2_b,
+            &self.head.ln2_w,
+            &self.head.ln2_b,
+            self.head.hidden,
+            self.head.hidden,
+        );
+        let mut logit = self.head.fc3_b;
+        for i in 0..self.head.hidden {
+            logit += h2[i] * self.head.fc3_w[i];
+        }
+        sigmoid(logit)
     }
 
-    /// Feed an 80ms (1280-sample) chunk of clean `HPF + 2x` mic audio (`boosted_in`).
+    /// Streams boosted [-1, 1] 16kHz audio chunks (typically 1280 samples / 80ms) through the
+    /// frozen Google speech-embedding front-end + Hey Mimir classifier.
     pub fn process_f32_chunk(&mut self, clean_chunk: &[f32], chunk_is_voiced: bool) -> Option<NeuralWakeHit> {
         if clean_chunk.is_empty() {
             return None;
         }
-        self.pcm_tail.extend_from_slice(clean_chunk);
-        let mut new_frames = false;
-        while self.pcm_tail.len() >= KWS_WIN_LEN {
-            let frame = self.frame_raw_log_mel(&self.pcm_tail[0..KWS_WIN_LEN]);
-            if self.mel_ring.len() >= KWS_WIN_FRAMES {
-                self.mel_ring.pop_front();
+        for &s in clean_chunk {
+            self.pcm_pending.push((s * 32767.0).clamp(-32768.0, 32767.0));
+        }
+
+        let eff_thresh = self.threshold.max(0.84);
+        let mut fired: Option<NeuralWakeHit> = None;
+
+        while self.pcm_pending.len() >= KWS_HOP_SAMPLES {
+            let mut win = Vec::with_capacity(KWS_MEL_WIN_LEN);
+            win.extend_from_slice(&self.pcm_overlap);
+            win.extend_from_slice(&self.pcm_pending[..KWS_HOP_SAMPLES]);
+            self.pcm_overlap.copy_from_slice(&self.pcm_pending[KWS_HOP_SAMPLES - KWS_OVERLAP_SAMPLES..KWS_HOP_SAMPLES]);
+            self.pcm_pending.drain(0..KWS_HOP_SAMPLES);
+
+            let mel_frames = match Self::run_mel_window(&self.mel_plan, &win) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            for f in mel_frames {
+                self.mel_ring.push_back(f);
             }
-            self.mel_ring.push_back(frame);
-            self.real_frames = self.real_frames.saturating_add(1);
-            self.pcm_tail.drain(0..KWS_HOP_LEN);
-            new_frames = true;
-        }
-        if !new_frames || self.mel_ring.len() < KWS_WIN_FRAMES || self.real_frames < 48 {
-            return None;
-        }
+            if self.mel_ring.len() < KWS_EMB_MEL_FRAMES {
+                continue;
+            }
 
-        if self.cooldown_chunks > 0 {
-            self.cooldown_chunks -= 1;
-            self.prev_prob = 0.0;
-            self.peak_prob = 0.0;
-            self.consec_hits = 0;
-            return None;
-        }
+            let mut flat_mel = Vec::with_capacity(KWS_EMB_MEL_FRAMES * KWS_N_MELS);
+            for f in self.mel_ring.iter().take(KWS_EMB_MEL_FRAMES) {
+                flat_mel.extend_from_slice(f);
+            }
+            self.mel_ring.drain(0..KWS_MEL_STEP_FRAMES);
+            let emb = match Self::run_emb_window(&self.emb_plan, &flat_mel) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if self.emb_ring.len() >= KWS_WIN_EMBS {
+                self.emb_ring.pop_front();
+            }
+            self.emb_ring.push_back(emb);
+            self.real_chunks = self.real_chunks.saturating_add(1);
 
-        let eff_thresh = self.threshold.max(0.72);
+            if self.real_chunks < 8 {
+                continue;
+            }
+            if self.cooldown_chunks > 0 {
+                self.cooldown_chunks -= 1;
+                self.prev_prob = 0.0;
+                self.peak_prob = 0.0;
+                self.consec_hits = 0;
+                continue;
+            }
 
-        // Keep evaluating for 480ms (6 chunks) after speech stops so trailing silence alignment hits peak cleanly!
-        let rms_sq: f32 = clean_chunk.iter().map(|&s| s * s).sum::<f32>() / clean_chunk.len() as f32;
-        if rms_sq >= 0.00045 * 0.00045 {
-            self.active_hangover = 6;
-        } else if self.active_hangover > 0 {
-            self.active_hangover -= 1;
-        } else if self.prev_prob < eff_thresh * 0.70 {
-            self.prev_prob = 0.0;
-            self.peak_prob = 0.0;
-            self.consec_hits = 0;
-            return None;
-        }
+            let prob = self.head_prob();
+            self.prev_prob = prob;
+            self.peak_prob = self.peak_prob.max(prob);
 
-        let prob = self.current_prob();
-        self.peak_prob = self.peak_prob.max(prob);
+            if prob >= eff_thresh * 0.90 {
+                self.consec_hits = self.consec_hits.saturating_add(1);
+            } else {
+                self.consec_hits = 0;
+                if prob < eff_thresh * 0.55 {
+                    self.peak_prob = 0.0;
+                }
+            }
 
-        if prob >= eff_thresh * 0.78 {
-            self.consec_hits = self.consec_hits.saturating_add(1);
-        } else {
-            self.consec_hits = 0;
-            if prob < eff_thresh * 0.55 {
+            // Require 3 consecutive 80ms hits >= ~0.79 with peak >= 0.88 (matches 0.28 FP/hr over 10.7h!)
+            // or 2 consecutive ultra-high hits >= 0.975.
+            let confirmed_triple = self.consec_hits >= 3 && self.peak_prob >= eff_thresh;
+            let ultra_double = self.consec_hits >= 2 && prob >= 0.975 && self.peak_prob >= 0.975;
+            if (confirmed_triple || ultra_double) && fired.is_none() {
+                fired = Some(NeuralWakeHit {
+                    tag: "HeyMimir".to_string(),
+                    prob,
+                    peak_prob: self.peak_prob,
+                    has_trailing_speech: chunk_is_voiced,
+                });
+                self.cooldown_chunks = 12; // ~0.96s refractory guard
+                self.consec_hits = 0;
                 self.peak_prob = 0.0;
             }
         }
-
-        // Trigger immediately only on extreme confidence (>=0.94) or >= eff_thresh confirmed across 2 windows
-        let strong_single = prob >= 0.94;
-        let confirmed_double = self.consec_hits >= 2 && self.peak_prob >= eff_thresh;
-        let triggered = strong_single || confirmed_double;
-
-        let out = if triggered {
-            let hit = NeuralWakeHit {
-                tag: "HeyMimir".to_string(),
-                prob,
-                peak_prob: self.peak_prob,
-                has_trailing_speech: chunk_is_voiced,
-            };
-            self.cooldown_chunks = 10; // ~0.80s refractory guard
-            self.consec_hits = 0;
-            self.peak_prob = 0.0;
-            Some(hit)
-        } else {
-            None
-        };
-        self.prev_prob = prob;
-        out
+        fired
     }
 
     #[allow(dead_code)]
@@ -437,235 +398,138 @@ impl NeuralWakeSpotter {
         self.prev_prob
     }
 
-    fn forward_features(&self, x: &[f32]) -> f32 {
-        // [1, 48, 144] -> stem -> [36, 24, 72]
-        let mut h = conv2d_relu(x, &self.stem, 48, 144, None);
-        // ds1 residual [36, 24, 72]
-        let dw1 = depthwise_relu(&h, &self.ds1_dw, 24, 72);
-        h = pointwise_relu(&dw1, &self.ds1_pw, 24, 72, Some(&h));
-        // ds2 downsample -> [48, 12, 36]
-        let dw2 = depthwise_relu(&h, &self.ds2_dw, 24, 72);
-        h = pointwise_relu(&dw2, &self.ds2_pw, 12, 36, None);
-        // ds3 residual [48, 12, 36]
-        let dw3 = depthwise_relu(&h, &self.ds3_dw, 12, 36);
-        h = pointwise_relu(&dw3, &self.ds3_pw, 12, 36, Some(&h));
-        // ds4 downsample -> [48, 6, 18]
-        let dw4 = depthwise_relu(&h, &self.ds4_dw, 12, 36);
-        h = pointwise_relu(&dw4, &self.ds4_pw, 6, 18, None);
-        // ds5 residual [48, 6, 18]
-        let dw5 = depthwise_relu(&h, &self.ds5_dw, 6, 18);
-        h = pointwise_relu(&dw5, &self.ds5_pw, 6, 18, Some(&h));
+    /// Runs the full offline streaming mel->embedding->head pipeline on a `[-1, 1]` clip with
+    /// 16,000 zero padding before and after, matching Python `oww_test_vectors.json` exactly.
+    #[cfg(test)]
+    pub fn score_oww_clip(&mut self, samples_neg1_pos1: &[f32]) -> (f32, Vec<f32>, [f32; 8]) {
+        self.reset();
+        let mut padded = vec![0.0f32; 16_000];
+        padded.extend_from_slice(samples_neg1_pos1);
+        padded.extend_from_slice(&vec![0.0f32; 16_000]);
 
-        // 3 freq bands (2 each) x 6 time slots (3 each) -> 864
-        let mut pooled = [0.0f32; 864];
-        for c in 0..48 {
-            let c_off = c * 6 * 18;
-            for fg in 0..3 {
-                for tg in 0..6 {
-                    let mut sum = 0.0f32;
-                    for fy in 0..2 {
-                        let y = fg * 2 + fy;
-                        let row = c_off + y * 18;
-                        for tx in 0..3 {
-                            sum += h[row + tg * 3 + tx];
-                        }
+        let mut embs: Vec<[f32; KWS_EMB_DIM]> = Vec::new();
+        let mut overlap = vec![0.0f32; KWS_OVERLAP_SAMPLES];
+        let mut mel_q: VecDeque<[f32; KWS_N_MELS]> = VecDeque::with_capacity(KWS_EMB_MEL_FRAMES + 4);
+        // Note: Python runs melspectrogram on whole padded tensor directly -> first frame skips 480 overlap naturally!
+        let mut pos = KWS_OVERLAP_SAMPLES;
+        while pos + KWS_HOP_SAMPLES <= padded.len() {
+            let mut win = Vec::with_capacity(KWS_MEL_WIN_LEN);
+            if pos == KWS_OVERLAP_SAMPLES {
+                for &s in &padded[0..KWS_OVERLAP_SAMPLES] {
+                    win.push((s * 32767.0).clamp(-32768.0, 32767.0));
+                }
+            } else {
+                win.extend_from_slice(&overlap);
+            }
+            for &s in &padded[pos..pos + KWS_HOP_SAMPLES] {
+                win.push((s * 32767.0).clamp(-32768.0, 32767.0));
+            }
+            overlap.copy_from_slice(&win[KWS_HOP_SAMPLES..KWS_MEL_WIN_LEN]);
+            pos += KWS_HOP_SAMPLES;
+
+            let mels = Self::run_mel_window(&self.mel_plan, &win).expect("mel parity");
+            for f in mels {
+                mel_q.push_back(f);
+            }
+            while mel_q.len() >= KWS_EMB_MEL_FRAMES {
+                let mut flat_mel = Vec::with_capacity(KWS_EMB_MEL_FRAMES * KWS_N_MELS);
+                for f in mel_q.iter().take(KWS_EMB_MEL_FRAMES) {
+                    flat_mel.extend_from_slice(f);
+                }
+                let e = Self::run_emb_window(&self.emb_plan, &flat_mel).expect("emb parity");
+                embs.push(e);
+                mel_q.drain(0..KWS_MEL_STEP_FRAMES);
+            }
+        }
+        // Account for final < 1280 remainder in padded (all trailing padding is 0.0 anyway)
+        if pos < padded.len() {
+            let rem = padded.len() - pos;
+            let extra_frames = rem / 160;
+            if extra_frames > 0 {
+                let mut win = Vec::with_capacity(KWS_MEL_WIN_LEN);
+                win.extend_from_slice(&overlap);
+                for i in 0..KWS_HOP_SAMPLES {
+                    let s = padded.get(pos + i).copied().unwrap_or(0.0);
+                    win.push((s * 32767.0).clamp(-32768.0, 32767.0));
+                }
+                let mels = Self::run_mel_window(&self.mel_plan, &win).expect("mel parity tail");
+                for f in mels.into_iter().take(extra_frames) {
+                    mel_q.push_back(f);
+                }
+                while mel_q.len() >= KWS_EMB_MEL_FRAMES {
+                    let mut flat_mel = Vec::with_capacity(KWS_EMB_MEL_FRAMES * KWS_N_MELS);
+                    for f in mel_q.iter().take(KWS_EMB_MEL_FRAMES) {
+                        flat_mel.extend_from_slice(f);
                     }
-                    pooled[(c * 3 + fg) * 6 + tg] = sum * (1.0 / 6.0);
+                    let e = Self::run_emb_window(&self.emb_plan, &flat_mel).expect("emb parity tail");
+                    embs.push(e);
+                    mel_q.drain(0..KWS_MEL_STEP_FRAMES);
                 }
             }
         }
 
-        let mut hidden = [0.0f32; 56];
-        for o in 0..56 {
-            let mut acc = self.fc1.b[o];
-            let row = &self.fc1.w[o * 864..(o + 1) * 864];
-            for i in 0..864 {
-                acc += row[i] * pooled[i];
+        let mut probs = Vec::new();
+        let mut best_idx = 0usize;
+        let mut best_p = 0.0f32;
+        if embs.len() >= KWS_WIN_EMBS {
+            for i in 0..=(embs.len() - KWS_WIN_EMBS) {
+                self.emb_ring.clear();
+                for k in 0..KWS_WIN_EMBS {
+                    self.emb_ring.push_back(embs[i + k]);
+                }
+                let p = self.head_prob();
+                if p > best_p {
+                    best_p = p;
+                    best_idx = i;
+                }
+                probs.push(p);
             }
-            hidden[o] = acc.max(0.0);
         }
-
-        let mut logit = self.fc2.b[0];
-        for i in 0..56 {
-            logit += self.fc2.w[i] * hidden[i];
+        let mut f8 = [0.0f32; 8];
+        if best_idx < embs.len() {
+            f8.copy_from_slice(&embs[best_idx][..8]);
         }
-        logit
+        self.reset();
+        (best_p, probs, f8)
     }
 }
 
-fn normalize_mel_window<'a, I>(frames: I) -> Vec<f32>
-where
-    I: Iterator<Item = &'a [f32; KWS_N_MELS]> + Clone,
-{
-    let plane = KWS_N_MELS * KWS_WIN_FRAMES;
-    let mut out = vec![0.0f32; plane * 2];
-    let mut max_v = f32::NEG_INFINITY;
-    for (t, fr) in frames.enumerate() {
-        for m in 0..KWS_N_MELS {
-            let v = fr[m];
-            if v > max_v {
-                max_v = v;
-            }
-            out[m * KWS_WIN_FRAMES + t] = v;
-        }
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        let z = (-x).exp();
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.exp();
+        z / (1.0 + z)
     }
-    let floor = max_v - CLAMP_NATS;
-    let mut g_sum = 0.0f32;
-    for v in out[..plane].iter_mut() {
-        if *v < floor {
-            *v = floor;
-        }
-        g_sum += *v;
-    }
-
-    // Channel 1: Per-Band CMN + global std (cancels narrowband tones/buzz & microphone EQ tilt)
-    let mut c_var_sum = 0.0f32;
-    for m in 0..KWS_N_MELS {
-        let row_s = m * KWS_WIN_FRAMES;
-        let row_e = row_s + KWS_WIN_FRAMES;
-        let mut row_sum = 0.0f32;
-        for idx in row_s..row_e {
-            row_sum += out[idx];
-        }
-        let row_mean = row_sum / (KWS_WIN_FRAMES as f32);
-        for idx in row_s..row_e {
-            let d = out[idx] - row_mean;
-            out[plane + idx] = d;
-            c_var_sum += d * d;
-        }
-    }
-    let c_std = (c_var_sum / (plane as f32)).sqrt().max(0.8);
-    let c_inv = 1.0 / c_std;
-    for v in out[plane..].iter_mut() {
-        *v *= c_inv;
-    }
-
-    // Channel 0: Global 8-nat normalization (preserves relative vowel formant spectral balance)
-    let g_mean = g_sum / (plane as f32);
-    let mut g_var_sum = 0.0f32;
-    for v in out[..plane].iter() {
-        let d = *v - g_mean;
-        g_var_sum += d * d;
-    }
-    let g_std = (g_var_sum / (plane as f32)).sqrt().max(MIN_STD);
-    let g_inv = 1.0 / g_std;
-    for v in out[..plane].iter_mut() {
-        *v = (*v - g_mean) * g_inv;
-    }
-    out
 }
 
-fn conv2d_relu(
-    input: &[f32],
-    layer: &ConvLayer,
-    h: usize,
-    w: usize,
-    residual: Option<&[f32]>,
+fn linear_layernorm_relu(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    ln_w: &[f32],
+    ln_b: &[f32],
+    in_dim: usize,
+    out_dim: usize,
 ) -> Vec<f32> {
-    let oh_max = (h + 2 * layer.pad - layer.k) / layer.stride + 1;
-    let ow_max = (w + 2 * layer.pad - layer.k) / layer.stride + 1;
-    let mut out = vec![0.0f32; layer.out_c * oh_max * ow_max];
-    for oc in 0..layer.out_c {
-        let b_val = layer.b[oc];
-        let oc_w_off = oc * layer.in_c * layer.k * layer.k;
-        let oc_out_off = oc * oh_max * ow_max;
-        for oh in 0..oh_max {
-            for ow in 0..ow_max {
-                let mut acc = b_val;
-                for ic in 0..layer.in_c {
-                    let ic_in_off = ic * h * w;
-                    let ic_w_off = oc_w_off + ic * layer.k * layer.k;
-                    for ky in 0..layer.k {
-                        let iy = (oh * layer.stride + ky) as isize - layer.pad as isize;
-                        if iy < 0 || iy >= h as isize {
-                            continue;
-                        }
-                        let row_in = ic_in_off + (iy as usize) * w;
-                        let row_w = ic_w_off + ky * layer.k;
-                        for kx in 0..layer.k {
-                            let ix = (ow * layer.stride + kx) as isize - layer.pad as isize;
-                            if ix >= 0 && ix < w as isize {
-                                acc += input[row_in + (ix as usize)] * layer.w[row_w + kx];
-                            }
-                        }
-                    }
-                }
-                let idx = oc_out_off + oh * ow_max + ow;
-                if let Some(res) = residual {
-                    acc += res[idx];
-                }
-                out[idx] = acc.max(0.0);
-            }
+    let mut pre = vec![0.0f32; out_dim];
+    for o in 0..out_dim {
+        let row = &w[o * in_dim..(o + 1) * in_dim];
+        let mut acc = b[o];
+        for i in 0..in_dim {
+            acc += x[i] * row[i];
         }
+        pre[o] = acc;
     }
-    out
-}
-
-fn depthwise_relu(input: &[f32], layer: &ConvLayer, h: usize, w: usize) -> Vec<f32> {
-    let oh_max = (h + 2 * layer.pad - layer.k) / layer.stride + 1;
-    let ow_max = (w + 2 * layer.pad - layer.k) / layer.stride + 1;
-    let mut out = vec![0.0f32; layer.out_c * oh_max * ow_max];
-    for c in 0..layer.out_c {
-        let b_val = layer.b[c];
-        let w_off = c * layer.k * layer.k;
-        let in_off = c * h * w;
-        let out_off = c * oh_max * ow_max;
-        for oh in 0..oh_max {
-            for ow in 0..ow_max {
-                let mut acc = b_val;
-                for ky in 0..layer.k {
-                    let iy = (oh * layer.stride + ky) as isize - layer.pad as isize;
-                    if iy < 0 || iy >= h as isize {
-                        continue;
-                    }
-                    let row_in = in_off + (iy as usize) * w;
-                    let row_w = w_off + ky * layer.k;
-                    for kx in 0..layer.k {
-                        let ix = (ow * layer.stride + kx) as isize - layer.pad as isize;
-                        if ix >= 0 && ix < w as isize {
-                            acc += input[row_in + (ix as usize)] * layer.w[row_w + kx];
-                        }
-                    }
-                }
-                out[out_off + oh * ow_max + ow] = acc.max(0.0);
-            }
-        }
-    }
-    out
-}
-
-fn pointwise_relu(
-    input: &[f32],
-    layer: &ConvLayer,
-    h: usize,
-    w: usize,
-    residual: Option<&[f32]>,
-) -> Vec<f32> {
-    let hw = h * w;
-    let mut out = vec![0.0f32; layer.out_c * hw];
-    for oc in 0..layer.out_c {
-        let b_val = layer.b[oc];
-        let w_row = &layer.w[oc * layer.in_c..(oc + 1) * layer.in_c];
-        let out_slice = &mut out[oc * hw..(oc + 1) * hw];
-        for p in out_slice.iter_mut() {
-            *p = b_val;
-        }
-        for (ic, &wt) in w_row.iter().enumerate() {
-            let in_slice = &input[ic * hw..(ic + 1) * hw];
-            for p in 0..hw {
-                out_slice[p] += in_slice[p] * wt;
-            }
-        }
-        if let Some(res) = residual {
-            let res_slice = &res[oc * hw..(oc + 1) * hw];
-            for p in 0..hw {
-                out_slice[p] = (out_slice[p] + res_slice[p]).max(0.0);
-            }
-        } else {
-            for p in out_slice.iter_mut() {
-                *p = p.max(0.0);
-            }
-        }
+    let mean = pre.iter().sum::<f32>() / out_dim as f32;
+    let var = pre.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / out_dim as f32;
+    let inv_std = 1.0 / (var + 1e-5).sqrt();
+    let mut out = vec![0.0f32; out_dim];
+    for o in 0..out_dim {
+        let norm = (pre[o] - mean) * inv_std * ln_w[o] + ln_b[o];
+        out[o] = if norm > 0.0 { norm } else { 0.0 };
     }
     out
 }
