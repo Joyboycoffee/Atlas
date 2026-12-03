@@ -346,11 +346,153 @@ fn send_keyboard_text(text: &str) {
     }
 }
 
+fn read_spotify_gsmtc_state() -> (String, String) {
+    let script = r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function AwaitOp($op, $t) { $asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }
+$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+$mgr = AwaitOp ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+foreach ($s in $mgr.GetSessions()) {
+    if ($s.SourceAppUserModelId -match "Spotify") {
+        $pb = $s.GetPlaybackInfo()
+        $mp = AwaitOp ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+        Write-Output "$($pb.PlaybackStatus)|$($mp.Artist) - $($mp.Title)"
+        exit 0
+    }
+}
+Write-Output "NONE|"
+"#;
+    if let Ok(out) = run_ps(script) {
+        if let Some((st, tr)) = out.trim().split_once('|') {
+            return (st.to_string(), tr.to_string());
+        }
+    }
+    ("NONE".into(), String::new())
+}
+
+fn ensure_spotify_page_playing(hwnd_val: isize, query: &str, before_status: &str, before_track: &str) {
+    let q_esc = query.replace('\'', "''");
+    let b_st = before_status.replace('\'', "''");
+    let b_tr = before_track.replace('\'', "''");
+    let script = format!(
+        r#"
+$HwndVal = [long]{hwnd}
+$Query = '{query}'
+$BeforeStatus = '{b_st}'
+$BeforeTrack = '{b_tr}'
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class SpPlayClick {{
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+    public static void LeftClick(int x, int y) {{
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(40);
+        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+        System.Threading.Thread.Sleep(30);
+        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+    }}
+}}
+"@
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
+function AwaitOp($op, $t) {{ $asTaskGeneric.MakeGenericMethod($t).Invoke($null, @($op)).GetAwaiter().GetResult() }}
+$null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
+
+function Get-SpotifyPlayback {{
+    try {{
+        $mgr = AwaitOp ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+        foreach ($s in $mgr.GetSessions()) {{
+            if ($s.SourceAppUserModelId -match "Spotify") {{
+                $pb = $s.GetPlaybackInfo()
+                $mp = AwaitOp ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+                return @($pb.PlaybackStatus.ToString(), "$($mp.Artist) - $($mp.Title)")
+            }}
+        }}
+    }} catch {{}}
+    return @("NONE", "")
+}}
+
+$cur = Get-SpotifyPlayback
+if ($cur[0] -eq "Playing" -and (($cur[1] -ne $BeforeTrack) -or ($BeforeStatus -ne "Playing"))) {{
+    Write-Output ("ALREADY_PLAYING|" + $cur[1])
+    exit 0
+}}
+
+$el = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$HwndVal)
+if (-not $el) {{ exit 1 }}
+$winRect = $el.Current.BoundingRectangle
+$condBtn = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+$qLow = $Query.Trim().ToLowerInvariant()
+
+for ($attempt = 0; $attempt -lt 6; $attempt++) {{
+    $btns = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condBtn)
+    $best = $null
+    $bestScore = -1
+    foreach ($b in $btns) {{
+        $name = [string]$b.Current.Name
+        if ([string]::IsNullOrWhiteSpace($name)) {{ continue }}
+        $r = $b.Current.BoundingRectangle
+        if ($r.IsEmpty -or $r.Width -lt 16 -or $r.Height -lt 16) {{ continue }}
+        # Exclude top window/search header and bottom player transport bar (avoid resuming old queue track!)
+        if ($r.Top -lt ($winRect.Top + 70)) {{ continue }}
+        if ($r.Bottom -gt ($winRect.Bottom - 125)) {{ continue }}
+        $low = $name.Trim().ToLowerInvariant()
+        if ($low -eq "play" -or $low.StartsWith("play ")) {{
+            if ($low.Contains("shuffle") -or $low.Contains("video") -or $low.Contains("device")) {{ continue }}
+            $score = 10
+            if (-not [string]::IsNullOrWhiteSpace($qLow) -and $low.Contains($qLow)) {{
+                $score = 100
+            }} elseif ($low -eq "play") {{
+                $score = 60
+            }}
+            if ($score -gt $bestScore) {{
+                $bestScore = $score
+                $best = $b
+                if ($score -eq 100) {{ break }}
+            }}
+        }}
+    }}
+    if ($best) {{
+        $invObj = $null
+        if ($best.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invObj)) {{
+            $invObj.Invoke()
+            Start-Sleep -Milliseconds 350
+            $after = Get-SpotifyPlayback
+            if ($after[0] -eq "Playing" -and (($after[1] -ne $BeforeTrack) -or ($BeforeStatus -ne "Playing"))) {{
+                Write-Output ("UIA_INVOKED|" + $best.Current.Name)
+                exit 0
+            }}
+        }}
+        $rc = $best.Current.BoundingRectangle
+        [SpPlayClick]::LeftClick([int]($rc.Left + $rc.Width / 2), [int]($rc.Top + $rc.Height / 2))
+        Write-Output ("UIA_CLICKED|" + $best.Current.Name)
+        exit 0
+    }}
+    Start-Sleep -Milliseconds 320
+}}
+exit 2
+"#,
+        hwnd = hwnd_val,
+        query = q_esc,
+        b_st = b_st,
+        b_tr = b_tr,
+    );
+    let _ = run_ps(&script);
+}
+
 fn spawn_spotify_search_and_play(query: String) {
     if cfg!(test) || query.trim().is_empty() {
         return;
     }
     std::thread::spawn(move || {
+        let (before_status, before_track) = read_spotify_gsmtc_state();
         let roam_app = std::env::var("APPDATA").unwrap_or_default();
         let spot_exe = PathBuf::from(&roam_app).join(r"Spotify\Spotify.exe");
         let launch_target = if spot_exe.exists() {
@@ -386,6 +528,9 @@ fn spawn_spotify_search_and_play(query: String) {
         send_keyboard_text(query.trim());
         std::thread::sleep(Duration::from_millis(1350));
         tap_vk_with_scan(VK_RETURN);
+        // Wait for track autoplay OR Artist/Album page render; if still paused/unchanged, click the page's Play button
+        std::thread::sleep(Duration::from_millis(1200));
+        ensure_spotify_page_playing(h, query.trim(), &before_status, &before_track);
     });
 }
 
