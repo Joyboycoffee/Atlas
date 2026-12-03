@@ -104,11 +104,13 @@ class MimirVoiceEngine:
         self.index.make_direct_map()
         self.bh, self.ah = signal.butter(N=5, Wn=48, btype="high", fs=16000)
 
-        # Warmup CUDA kernels without evicting active model pages (avoids cold page-fault lag)
+        # First warmup + release 2.5GB of cold one-time setup pages, then re-warm hot inference pages in RAM
         _ = self.synthesize("Ready.")
         gc.collect()
         if self.device == "cuda":
             torch.cuda.empty_cache()
+        _trim_working_set()
+        _ = self.synthesize("Ready.")
         print(f"[MimirTTS] Ready in {time.time() - t0:.2f}s (sr={self.tgt_sr})", flush=True)
 
     def _rmvpe_f0(self, audio_16k: np.ndarray, thred: float = 0.03) -> np.ndarray:
