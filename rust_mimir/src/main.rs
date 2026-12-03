@@ -457,6 +457,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         .with_timer_mgr(shared.timer_mgr.clone())
         .with_calendar_mgr(cal_mgr.clone())
         .with_profile(profile_mem.clone());
+    let ha_stop = shared.clone();
+    brain.ha.start_background_refresh(move || ha_stop.stop.load(Ordering::Relaxed));
     let wake_chime = build_chime_samples(587.33, 880.00);
     let done_chime = build_chime_samples(659.25, 440.00);
     let soft_pip = build_soft_pip();
@@ -697,7 +699,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                             log_line(base, &format!("TTS error: {}", e));
                                         }
                                         // Flush acoustic reverb + speaker ring-out so Mimir never hears himself
-                                        let drain_ms = if brain.last_reply_sensitive { 380 } else { 240 };
+                                        let drain_ms = if brain.last_reply_sensitive { 320 } else { 180 };
                                         drain_mic(&mic.rx, Duration::from_millis(drain_ms));
                                     }
                                     last_tts_reply = reply;
@@ -789,8 +791,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                             wake_hit = Some(hit);
                             saw_voice_for_wake = false;
                             quiet_after_voice = 0;
-                        } else if saw_voice_for_wake && quiet_after_voice >= 3 {
-                            // 240ms silence pause after casual speech: force Kaldi final lattice check + reset stale context
+                        } else if saw_voice_for_wake && quiet_after_voice >= 4 {
+                            // 320ms silence after speech: survives brief "Hey, Mimir" pauses while finalizing casual wakes
                             if let Some(hit) = spotter.finalize_speech() {
                                 wake_hit = Some(hit);
                             }
@@ -846,7 +848,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     .iter()
                     .flat_map(|(c, _)| c.iter().copied())
                     .collect();
-                if let Some(tail) = record_command_raw(&mic.rx, &mut agc) {
+                // Trailing speech already started in pre_buf: wait <= 1s for extra words instead of 6s stall
+                if let Some(tail) = record_command_raw_opts(&mic.rx, &mut agc, 1, 1, None) {
                     if tail.len() >= 1280 {
                         combined.extend_from_slice(&tail);
                     }
@@ -903,7 +906,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                         if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
                                             log_line(base, &format!("TTS error: {}", e));
                                         }
-                                        let drain_ms = if brain.last_reply_sensitive { 380 } else { 240 };
+                                        let drain_ms = if brain.last_reply_sensitive { 320 } else { 180 };
                                         drain_mic(&mic.rx, Duration::from_millis(drain_ms));
                                     }
                                     last_tts_reply = reply;
@@ -1483,8 +1486,8 @@ mod tests {
             for s in &speech {
                 sig.push(s * 0.008);
             }
-            // 500ms trailing silence triggers 240ms fast-finalize cleanly just like live standby loop
-            for idx in 0..8000 {
+            // 600ms trailing silence triggers 320ms fast-finalize cleanly just like live standby loop
+            for idx in 0..9600 {
                 sig.push(((idx as f32 * 0.37).sin()) * 0.0003);
             }
 
@@ -1505,7 +1508,7 @@ mod tests {
                     hits.push(hit);
                     saw_v = false;
                     quiet_c = 0;
-                } else if saw_v && quiet_c >= 3 {
+                } else if saw_v && quiet_c >= 4 {
                     if let Some(hit) = spotter.finalize_speech() {
                         hits.push(hit);
                     }
@@ -1823,6 +1826,14 @@ mod tests {
         assert_eq!(isolated_brain.last_backend, "local-nectar");
         assert!(!r_phone_app.is_empty());
         println!("Phone app open -> {}", r_phone_app);
+
+        let r_ampere = isolated_brain
+            .ask("Can you open Ampere app on my phone?")
+            .expect("Ampere local path failed");
+        assert_eq!(isolated_brain.last_backend, "local-nectar");
+        assert!(!r_ampere.is_empty());
+        assert!(!r_ampere.contains("Wireless ADB") && !r_ampere.contains("Wireless Debugging"));
+        println!("Ampere open -> {}", r_ampere);
 
         let _guard = VOSK_TEST_LOCK.lock().unwrap();
         let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");

@@ -10,8 +10,8 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const NECTAR_AGENT_EXE: &str = r"C:\Program Files\Nectarlink\nectarlink-agent.exe";
@@ -574,9 +574,9 @@ fn nectar_agent_do_with_timeout(action: &str, args: Option<Value>, max_wait: Dur
             }
             Ok(None) => {
                 if start.elapsed() >= max_wait {
-                    // Detach background waiter so Mimir never freezes for 45-51s while NectarLink awaits UI click
+                    // Detach waiter draining stdout/stderr so Mimir never freezes while NectarLink awaits UI click
                     std::thread::spawn(move || {
-                        let _ = child.wait();
+                        let _ = child.wait_with_output();
                     });
                     return Err("CONFIRM_PENDING: Check the NectarLink window to approve.".into());
                 }
@@ -601,60 +601,65 @@ fn adb_exe_path() -> Option<PathBuf> {
     Some(PathBuf::from("adb"))
 }
 
-fn adb_first_serial() -> Option<String> {
-    let adb = adb_exe_path()?;
-    let parse_online = |stdout: &[u8]| -> Option<String> {
-        let txt = String::from_utf8_lossy(stdout);
-        for line in txt.lines().skip(1) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 && parts[1] == "device" {
-                return Some(parts[0].to_string());
-            }
-        }
-        None
-    };
+/// Rejects local desktop Android emulators (e.g. BlueStacks 127.0.0.1:16448 / SM_S926B) so ADB only targets a real phone.
+pub fn is_emulator_adb_line(serial: &str, details: &str) -> bool {
+    let s = serial.trim().to_ascii_lowercase();
+    let d = details.to_ascii_lowercase();
+    s.starts_with("127.0.0.1:")
+        || s.starts_with("localhost:")
+        || s.starts_with("emulator-")
+        || d.contains("sm_s926b")
+        || d.contains("bluestacks")
+        || d.contains("vbox")
+        || d.contains("ldplayer")
+        || d.contains("nox")
+        || d.contains("memu")
+}
 
+/// Passively returns a real physical phone already connected in ADB (USB or NectarLink-managed debugging),
+/// never probing mDNS or forcing Wireless Debugging on.
+fn adb_first_serial() -> Option<String> {
+    static NEG_CACHE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    let neg_lock = NEG_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(until) = *neg_lock.lock().unwrap() {
+        if Instant::now() < until {
+            return None;
+        }
+    }
+
+    let adb = adb_exe_path()?;
     if let Ok(out) = Command::new(&adb)
-        .args(["devices"])
+        .args(["devices", "-l"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
         if out.status.success() {
-            if let Some(s) = parse_online(&out.stdout) {
-                return Some(s);
-            }
-        }
-    }
-
-    // Auto-discover & connect paired Android Wireless Debugging endpoint over mDNS
-    if let Ok(mdns) = Command::new(&adb)
-        .args(["mdns", "services"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        let txt = String::from_utf8_lossy(&mdns.stdout);
-        for line in txt.lines() {
-            if line.contains("_adb-tls-connect._tcp") {
-                if let Some(addr) = line.split_whitespace().find(|t| t.contains(':')) {
-                    let _ = Command::new(&adb)
-                        .args(["connect", addr])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
-                    if let Ok(re_out) = Command::new(&adb)
-                        .args(["devices"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                    {
-                        if re_out.status.success() {
-                            if let Some(s) = parse_online(&re_out.stdout) {
-                                return Some(s);
-                            }
-                        }
-                    }
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            for line in txt.lines().skip(1) {
+                let mut parts = line.split_whitespace();
+                let Some(serial) = parts.next() else { continue };
+                let Some(state) = parts.next() else { continue };
+                if state != "device" {
+                    continue;
                 }
+                let details: String = parts.collect::<Vec<_>>().join(" ");
+                if is_emulator_adb_line(serial, &details) {
+                    continue;
+                }
+                candidates.push((serial.to_string(), details));
+            }
+            if let Some((serial, _)) = candidates
+                .iter()
+                .find(|(_, d)| d.to_ascii_lowercase().contains("m2010j19si") || d.to_ascii_lowercase().contains("xiaomi") || d.to_ascii_lowercase().contains("redmi"))
+                .or_else(|| candidates.first())
+            {
+                *neg_lock.lock().unwrap() = None;
+                return Some(serial.clone());
             }
         }
     }
+    *neg_lock.lock().unwrap() = Some(Instant::now() + Duration::from_secs(10));
     None
 }
 
@@ -961,44 +966,57 @@ fn format_nectar_error_for_user(action_desc: &str, err: &str) -> String {
     }
 }
 
+fn nectar_app_windows_available() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    if let Ok(v) = nectar_agent_do_with_timeout("device.get", None, Duration::from_millis(1000)) {
+        return v["features"]["mirroring.app_windows"].as_str() == Some("available");
+    }
+    false
+}
+
 fn open_phone_app(target: &str) -> String {
     let low = target.trim().to_ascii_lowercase();
     if low == "mirror" || low == "phone screen" || low == "screen" || low == "phone" {
-        return match nectar_agent_do("mirror.open", None) {
+        return match nectar_agent_do_with_timeout("mirror.open", None, Duration::from_millis(1800)) {
             Ok(_) => "Opening your phone screen mirror on your PC via Nectar Link.".into(),
             Err(e) => format_nectar_error_for_user("mirror your phone", &e),
         };
     }
 
-    if let Ok(msg) = adb_open_app(target) {
-        return msg;
-    }
-
+    // 1. NectarLink web/App-Link path works over plain Wi-Fi without requiring debugging mode
     if let Some(url) = known_android_app_url(&low) {
+        if let Ok(msg) = adb_open_app(target) {
+            return msg;
+        }
         return match nectar_agent_do_with_timeout("link.open", Some(json!({"url": url})), Duration::from_millis(1800)) {
             Ok(_) => format!("Sent {} to open on your phone via Nectar Link.", target),
             Err(e) => format_nectar_error_for_user(&format!("opening {} on your phone", target), &e),
         };
     }
 
-    match nectar_agent_do("mirror.apps", None) {
-        Ok(v) => {
+    // 2. For installed apps without web URLs (e.g. Ampere, GPay, Settings), check NectarLink Elevated App Windows first (~19ms)
+    if nectar_app_windows_available() {
+        if let Ok(v) = nectar_agent_do_with_timeout("mirror.apps", None, Duration::from_millis(3500)) {
             if let Some((app_name, pkg)) = find_mirror_app(&v, &low) {
                 return match nectar_agent_do_with_timeout("mirror.open", Some(json!({"app": pkg})), Duration::from_millis(1800)) {
-                    Ok(_) => format!("Opening {} from your phone in Nectar Link's PC mirror window (for launching directly on your phone screen, turn on Wireless Debugging so I can connect ADB).", app_name),
+                    Ok(_) => format!("Opening {} via Nectar Link app window.", app_name),
                     Err(e) => format_nectar_error_for_user(&format!("opening {}", app_name), &e),
                 };
             }
-            format!("I could not find {} installed on your phone via Nectar Link.", target)
         }
-        Err(e) if e.contains("UNSUPPORTED") => {
-            format!(
-                "Your phone does not support launching {} directly over Nectar Link app-streaming yet; I can open web-linked apps like YouTube, Spotify, WhatsApp, Instagram, Maps, or Chrome via Nectar Link, or any app if Wireless ADB is connected.",
-                target
-            )
-        }
-        Err(e) => format_nectar_error_for_user(&format!("listing phone apps for {}", target), &e),
     }
+
+    // 3. Fallback to real USB / NectarLink-managed ADB phone if attached (never emulators)
+    if let Ok(msg) = adb_open_app(target) {
+        return msg;
+    }
+
+    format!(
+        "{} needs Nectar Link's Elevated app-window mode unlocked on your phone, brother. Plug in USB briefly or reconnect Elevated mode in Nectar Link so it can launch {} while still protecting your banking apps.",
+        target, target
+    )
 }
 
 fn pc_stats_sentence() -> String {
@@ -1031,22 +1049,24 @@ pub fn notify_phone(title: &str) -> Result<(), String> {
 }
 
 fn phone_full_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
+    static SETTINGS_UNSUP_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
     let mut parts = Vec::new();
-    let conn = nectar_agent_do("devices.list", None)
-        .ok()
-        .and_then(|v| {
-            v["devices"]
-                .as_array()
-                .and_then(|a| a.first().map(|d| d["online"].as_bool().unwrap_or(false)))
+    let conn = cfg
+        .and_then(|c| {
+            nectar_get_loopback(c, "/v1/devices").ok().and_then(|v| {
+                v["devices"]
+                    .as_array()
+                    .and_then(|a| a.first().map(|d| d["online"].as_bool().unwrap_or(false)))
+            })
         })
         .or_else(|| {
-            cfg.and_then(|c| {
-                nectar_get_loopback(c, "/v1/devices").ok().and_then(|v| {
-                    v["devices"].as_array().and_then(|a| {
-                        a.first().map(|d| d["online"].as_bool().unwrap_or(false))
-                    })
+            nectar_agent_do_with_timeout("devices.list", None, Duration::from_millis(1000))
+                .ok()
+                .and_then(|v| {
+                    v["devices"]
+                        .as_array()
+                        .and_then(|a| a.first().map(|d| d["online"].as_bool().unwrap_or(false)))
                 })
-            })
         });
 
     let ha_bat = live_phone_battery();
@@ -1087,21 +1107,35 @@ fn phone_full_stats_sentence(cfg: Option<&NectarApiConfig>) -> String {
         (None, None) => {}
     }
 
-    if let Ok(settings) = nectar_agent_do("phone.settings", None) {
-        let vol = settings["volume"].as_i64();
-        let bri = settings["brightness"].as_i64();
-        let ringer = settings["ringer"].as_str().unwrap_or("normal");
-        let wifi = settings["wifi"].as_bool().unwrap_or(false);
-        let bt = settings["bluetooth"].as_bool().unwrap_or(false);
-        let dnd = settings["dnd"].as_bool().unwrap_or(false);
-        let mut s_parts = Vec::new();
-        if let Some(v) = vol { s_parts.push(format!("volume {} percent", v)); }
-        if let Some(b) = bri { s_parts.push(format!("brightness {} percent", b)); }
-        s_parts.push(format!("ringer {}", ringer));
-        s_parts.push(if wifi { "Wi-Fi on".into() } else { "Wi-Fi off".into() });
-        s_parts.push(if bt { "Bluetooth on".into() } else { "Bluetooth off".into() });
-        if dnd { s_parts.push("Do Not Disturb on".into()); }
-        parts.push(format!("Quick settings: {}.", s_parts.join(", ")));
+    let settings_skip = SETTINGS_UNSUP_UNTIL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .map_or(false, |u| Instant::now() < u);
+    if !settings_skip {
+        match nectar_agent_do_with_timeout("phone.settings", None, Duration::from_millis(1000)) {
+            Ok(settings) => {
+                let vol = settings["volume"].as_i64();
+                let bri = settings["brightness"].as_i64();
+                let ringer = settings["ringer"].as_str().unwrap_or("normal");
+                let wifi = settings["wifi"].as_bool().unwrap_or(false);
+                let bt = settings["bluetooth"].as_bool().unwrap_or(false);
+                let dnd = settings["dnd"].as_bool().unwrap_or(false);
+                let mut s_parts = Vec::new();
+                if let Some(v) = vol { s_parts.push(format!("volume {} percent", v)); }
+                if let Some(b) = bri { s_parts.push(format!("brightness {} percent", b)); }
+                s_parts.push(format!("ringer {}", ringer));
+                s_parts.push(if wifi { "Wi-Fi on".into() } else { "Wi-Fi off".into() });
+                s_parts.push(if bt { "Bluetooth on".into() } else { "Bluetooth off".into() });
+                if dnd { s_parts.push("Do Not Disturb on".into()); }
+                parts.push(format!("Quick settings: {}.", s_parts.join(", ")));
+            }
+            Err(e) if e.contains("UNSUPPORTED") => {
+                *SETTINGS_UNSUP_UNTIL.get_or_init(|| Mutex::new(None)).lock().unwrap() =
+                    Some(Instant::now() + Duration::from_secs(120));
+            }
+            Err(_) => {}
+        }
     }
 
     if let Some(adb_info) = adb_phone_stats() {
@@ -1680,7 +1714,14 @@ impl PhoneBatteryMonitor {
 
 #[cfg(test)]
 mod tests {
-    use super::PhoneBatteryMonitor;
+    use super::{is_emulator_adb_line, PhoneBatteryMonitor};
+
+    #[test]
+    fn test_adb_filters_out_emulators() {
+        assert!(is_emulator_adb_line("127.0.0.1:16448", "product:e3q model:SM_S926B device:e3q"));
+        assert!(is_emulator_adb_line("emulator-5554", "product:sdk_gphone64"));
+        assert!(!is_emulator_adb_line("8f3a91c2", "usb:1-1 product:citrus model:M2010J19SI device:citrus"));
+    }
 
     #[test]
     fn test_phone_battery_monitor_low_and_unplug_varied() {

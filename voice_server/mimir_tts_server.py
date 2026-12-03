@@ -104,16 +104,15 @@ class MimirVoiceEngine:
         self.index.make_direct_map()
         self.bh, self.ah = signal.butter(N=5, Wn=48, btype="high", fs=16000)
 
-        # Warmup CUDA kernels and release temporary CPU buffers
+        # Warmup CUDA kernels without evicting active model pages (avoids cold page-fault lag)
         _ = self.synthesize("Ready.")
         gc.collect()
         if self.device == "cuda":
             torch.cuda.empty_cache()
-        _trim_working_set()
         print(f"[MimirTTS] Ready in {time.time() - t0:.2f}s (sr={self.tgt_sr})", flush=True)
 
     def _rmvpe_f0(self, audio_16k: np.ndarray, thred: float = 0.03) -> np.ndarray:
-        with torch.no_grad():
+        with torch.inference_mode():
             t = torch.from_numpy(audio_16k).float().to(self.device).unsqueeze(0)
             mel = self.mel_extractor(t, center=True)
             n_frames = mel.shape[-1]
@@ -137,12 +136,13 @@ class MimirVoiceEngine:
         f0[f0 == 10] = 0
         return f0
 
-    def synthesize(self, text: str, f0_up_key: int = -1, index_rate: float = 0.78, speed: float = 0.95) -> bytes:
+    def synthesize(self, text: str, f0_up_key: int = -1, index_rate: float = 0.78, speed: float = 0.96) -> bytes:
         text = text.strip()
         if not text:
             return b""
         with self.lock:
-            chunks = [audio for _, _, audio in self.pipe(text, voice="bm_lewis", speed=speed)]
+            with torch.inference_mode():
+                chunks = [audio for _, _, audio in self.pipe(text, voice="bm_lewis", speed=speed)]
             if not chunks:
                 return b""
             audio_in = np.concatenate(chunks).astype(np.float32)
@@ -150,8 +150,9 @@ class MimirVoiceEngine:
             audio_16k = resample_poly(audio_in, 2, 3).astype(np.float32)
             audio_16k = signal.filtfilt(self.bh, self.ah, audio_16k).astype(np.float32)
 
-            sr, window, x_pad = 16000, 160, 1
-            t_pad, t_pad_tgt = sr * x_pad, self.tgt_sr * x_pad
+            # 0.30s symmetric pad (4800 = 30 * 160 windows) keeps exact frame alignment while halving GPU/FAISS work vs 1.0s
+            sr, window = 16000, 160
+            t_pad, t_pad_tgt = 4800, (self.tgt_sr * 3) // 10
             audio_pad = np.pad(audio_16k, (t_pad, t_pad), mode="reflect")
             p_len = audio_pad.shape[0] // window
 
@@ -170,7 +171,7 @@ class MimirVoiceEngine:
 
             feats_in = torch.from_numpy(audio_pad).to(self.device).view(1, -1)
             feats_in = feats_in.half() if self.is_half else feats_in.float()
-            with torch.no_grad():
+            with torch.inference_mode():
                 feats = self.hubert(feats_in).last_hidden_state
             feats0 = feats.clone()
 
@@ -203,7 +204,7 @@ class MimirVoiceEngine:
 
             sid = torch.tensor([0], device=self.device).long()
             p_len_t = torch.tensor([p_len], device=self.device).long()
-            with torch.no_grad():
+            with torch.inference_mode():
                 audio_out = self.net_g.infer(feats, p_len_t, pitch, pitchf, sid)[0][0, 0].data.cpu().float().numpy()
 
             audio_out = audio_out[t_pad_tgt:-t_pad_tgt]
@@ -222,7 +223,22 @@ ENGINE: MimirVoiceEngine | None = None
 SERVER_REF: ThreadingHTTPServer | None = None
 
 
+class KeepAliveTtsServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class TtsHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        try:
+            import socket as _sock
+            self.connection.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
     def log_message(self, format, *args):
         pass
 
@@ -241,6 +257,7 @@ class TtsHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         else:
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
     def do_POST(self):
@@ -251,6 +268,7 @@ class TtsHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
             if SERVER_REF is not None:
@@ -268,6 +286,8 @@ class TtsHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(pcm)))
                 self.end_headers()
                 self.wfile.write(pcm)
+            except (ConnectionAbortedError, BrokenPipeError):
+                return
             except Exception as e:
                 err = json.dumps({"ok": False, "error": str(e)}).encode()
                 self.send_response(500)
@@ -278,6 +298,7 @@ class TtsHandler(BaseHTTPRequestHandler):
             return
 
         self.send_response(404)
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
 
@@ -285,7 +306,7 @@ def main():
     global ENGINE, SERVER_REF
     port = int(os.environ.get("MIMIR_VOICE_PORT", "9878"))
     ENGINE = MimirVoiceEngine()
-    SERVER_REF = ThreadingHTTPServer(("127.0.0.1", port), TtsHandler)
+    SERVER_REF = KeepAliveTtsServer(("127.0.0.1", port), TtsHandler)
     print(f"[MimirTTS] Listening on http://127.0.0.1:{port}", flush=True)
     try:
         SERVER_REF.serve_forever(poll_interval=2.0)

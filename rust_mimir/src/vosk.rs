@@ -150,7 +150,7 @@ impl VoskWakeSpotter {
                 }
             } else if let Some(pt) = v["partial"].as_str() {
                 let words: Vec<&str> = pt.split_whitespace().collect();
-                if let Some((wlen, has_trailing)) = Self::match_word_slice(&words, None, false) {
+                if let Some((wlen, has_trailing)) = Self::match_word_slice(&words, None, None, false) {
                     if wlen == 3 && has_trailing {
                         self.partial_streak = self.partial_streak.saturating_add(1);
                         if self.partial_streak >= 2 {
@@ -162,7 +162,7 @@ impl VoskWakeSpotter {
                             });
                         }
                     } else {
-                        // Let non-trailing wakes resolve cleanly in done/finalize_speech (240ms) with word confidences
+                        // Let non-trailing wakes resolve cleanly in done/finalize_speech (320ms) with word confidences & durations
                         self.partial_streak = 0;
                     }
                 } else {
@@ -191,14 +191,26 @@ impl VoskWakeSpotter {
         }
     }
 
-    fn match_word_slice(words: &[&str], confs: Option<&[f64]>, allow_member: bool) -> Option<(usize, bool)> {
+    fn match_word_slice(
+        words: &[&str],
+        confs: Option<&[f64]>,
+        durs: Option<&[f64]>,
+        allow_member: bool,
+    ) -> Option<(usize, bool)> {
         for i in 0..words.len() {
+            // Reject phantom 30-60ms glottal/nasal onset bursts misclassified as "hey" before standalone "Mee-meer"/"May-mere"
+            let dur_ok = durs.map_or(true, |d| d[i] >= 0.085);
+            if !dur_ok {
+                continue;
+            }
             if i + 2 < words.len()
                 && words[i] == "hey"
                 && matches!(words[i + 1], "mi" | "my" | "me" | "may")
                 && matches!(words[i + 2], "mere" | "mirror" | "meer")
             {
-                let ok = confs.map_or(true, |c| c[i] >= 0.46 && c[i + 1] >= 0.18 && c[i + 2] >= 0.25);
+                let ok = confs.map_or(true, |c| {
+                    c[i] >= 0.42 && c[i + 1] >= 0.18 && c[i + 2] >= 0.22
+                });
                 if ok {
                     return Some((3, words.len() > i + 3));
                 }
@@ -215,9 +227,9 @@ impl VoskWakeSpotter {
                     if words.get(i + 2).map_or(false, |&w| matches!(w, "of" | "in" | "for" | "this" | "at" | "on")) {
                         continue;
                     }
-                    (0.55, 0.38)
+                    (0.48, 0.34)
                 } else {
-                    (0.48, 0.28)
+                    (0.42, 0.25)
                 };
                 let ok = confs.map_or(true, |c| c[i] >= min_c0 && c[i + 1] >= min_c1);
                 if ok {
@@ -232,7 +244,15 @@ impl VoskWakeSpotter {
         let arr = v["result"].as_array()?;
         let words: Vec<&str> = arr.iter().map(|x| x["word"].as_str().unwrap_or("")).collect();
         let confs: Vec<f64> = arr.iter().map(|x| x["conf"].as_f64().unwrap_or(0.0)).collect();
-        let (_, has_trailing) = Self::match_word_slice(&words, Some(&confs), allow_member)?;
+        let durs: Vec<f64> = arr
+            .iter()
+            .map(|x| {
+                let st = x["start"].as_f64().unwrap_or(0.0);
+                let en = x["end"].as_f64().unwrap_or(st);
+                (en - st).max(0.0)
+            })
+            .collect();
+        let (_, has_trailing) = Self::match_word_slice(&words, Some(&confs), Some(&durs), allow_member)?;
         Some(WakeHit {
             tag: "HeyMimir".to_string(),
             has_trailing_speech: has_trailing,

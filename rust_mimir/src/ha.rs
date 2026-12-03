@@ -1,17 +1,24 @@
-//! Home Assistant REST client, IST time/date formatting, and cached forecast builder.
+//! Home Assistant REST client, IST time/date formatting, and background-warmed RAM cache.
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Default)]
+struct HaLiveCache {
+    summary: Option<(Instant, String)>,
+    forecast: Option<(Instant, String)>,
+    cal_range: Option<(Instant, String, String, Vec<(String, Option<String>, String)>)>,
+    down_until: Option<Instant>,
+}
 
 pub struct HaClient {
     pub url: String,
     pub token: String,
     agent: ureq::Agent,
-    forecast_cache: Option<(Instant, String)>,
-    summary_cache: Option<(Instant, String)>,
     cache_path: Option<PathBuf>,
-    down_until: Option<Instant>,
+    cache: Arc<Mutex<HaLiveCache>>,
 }
 
 impl HaClient {
@@ -24,16 +31,54 @@ impl HaClient {
             url: url.trim_end_matches('/').to_string(),
             token,
             agent,
-            forecast_cache: None,
-            summary_cache: None,
             cache_path: None,
-            down_until: None,
+            cache: Arc::new(Mutex::new(HaLiveCache::default())),
         }
     }
 
     pub fn with_cache_dir(mut self, dir: PathBuf) -> Self {
         self.cache_path = Some(dir.join("ha_devices_cache.txt"));
         self
+    }
+
+    pub fn start_background_refresh(&self, should_stop: impl Fn() -> bool + Send + 'static) {
+        if !self.enabled() {
+            return;
+        }
+        let url = self.url.clone();
+        let token = self.token.clone();
+        let cache = self.cache.clone();
+        let cache_path = self.cache_path.clone();
+        let agent = self.agent.clone();
+        std::thread::spawn(move || {
+            let mut last_cal_refresh = Instant::now() - Duration::from_secs(120);
+            while !should_stop() {
+                let is_down = cache
+                    .lock()
+                    .unwrap()
+                    .down_until
+                    .map_or(false, |u| Instant::now() < u);
+                if !is_down {
+                    let _ = Self::refresh_summary_live(&agent, &url, &token, &cache, cache_path.as_ref());
+                    if last_cal_refresh.elapsed() >= Duration::from_secs(90) {
+                        let start_ymd = current_ist_ymd();
+                        let end_ymd = add_days_ymd(&start_ymd, 35).unwrap_or_else(|| start_ymd.clone());
+                        let evs = Self::fetch_calendar_range_http(&agent, &url, &token, &start_ymd, &end_ymd);
+                        if !evs.is_empty() || !should_stop() {
+                            cache.lock().unwrap().cal_range =
+                                Some((Instant::now(), start_ymd, end_ymd, evs));
+                        }
+                        last_cal_refresh = Instant::now();
+                    }
+                }
+                for _ in 0..20 {
+                    if should_stop() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
     }
 
     fn load_disk_cache(&self) -> String {
@@ -59,17 +104,21 @@ impl HaClient {
         format_ist_datetime(secs, true)
     }
 
-    fn get_forecast(&mut self) -> String {
-        if let Some((ts, ref cached)) = self.forecast_cache {
+    fn fetch_forecast_cached(
+        agent: &ureq::Agent,
+        url: &str,
+        token: &str,
+        cache: &Arc<Mutex<HaLiveCache>>,
+    ) -> String {
+        if let Some((ts, ref cached)) = cache.lock().unwrap().forecast {
             if ts.elapsed() < Duration::from_secs(900) {
                 return cached.clone();
             }
         }
         let body = json!({"entity_id": "weather.home", "type": "daily"});
-        let resp = self
-            .agent
-            .post(&format!("{}/api/services/weather/get_forecasts?return_response", self.url))
-            .set("Authorization", &format!("Bearer {}", self.token))
+        let resp = agent
+            .post(&format!("{}/api/services/weather/get_forecasts?return_response", url))
+            .set("Authorization", &format!("Bearer {}", token))
             .timeout(Duration::from_secs(2))
             .send_json(body);
 
@@ -93,51 +142,49 @@ impl HaClient {
                     }
                     let txt = out.join("\n");
                     if !txt.is_empty() {
-                        self.forecast_cache = Some((Instant::now(), txt.clone()));
+                        cache.lock().unwrap().forecast = Some((Instant::now(), txt.clone()));
                         return txt;
                     }
                 }
             }
         }
-        self.forecast_cache.as_ref().map(|x| x.1.clone()).unwrap_or_default()
+        cache
+            .lock()
+            .unwrap()
+            .forecast
+            .as_ref()
+            .map(|x| x.1.clone())
+            .unwrap_or_default()
     }
 
-    pub fn get_summary(&mut self) -> String {
-        if !self.enabled() {
-            return String::new();
-        }
-        if let Some(until) = self.down_until {
-            if Instant::now() < until {
-                return self.load_disk_cache();
-            }
-        }
-        if let Some((ts, ref cached)) = self.summary_cache {
-            if ts.elapsed() < Duration::from_secs(15) {
-                return cached.clone();
-            }
-        }
-        let resp = self
-            .agent
-            .get(&format!("{}/api/states", self.url))
-            .set("Authorization", &format!("Bearer {}", self.token))
+    fn refresh_summary_live(
+        agent: &ureq::Agent,
+        url: &str,
+        token: &str,
+        cache: &Arc<Mutex<HaLiveCache>>,
+        cache_path: Option<&PathBuf>,
+    ) -> Option<String> {
+        let resp = agent
+            .get(&format!("{}/api/states", url))
+            .set("Authorization", &format!("Bearer {}", token))
             .timeout(Duration::from_secs(2))
             .call();
 
         let list: Vec<Value> = match resp {
             Ok(r) => {
-                self.down_until = None;
+                cache.lock().unwrap().down_until = None;
                 match r.into_json() {
                     Ok(v) => v,
-                    Err(_) => return self.load_disk_cache(),
+                    Err(_) => return None,
                 }
             }
             Err(_) => {
-                self.down_until = Some(Instant::now() + Duration::from_secs(45));
-                return self.load_disk_cache();
+                cache.lock().unwrap().down_until = Some(Instant::now() + Duration::from_secs(45));
+                return None;
             }
         };
         if list.is_empty() {
-            return String::new();
+            return Some(String::new());
         }
 
         let mut map = std::collections::BTreeMap::new();
@@ -188,7 +235,7 @@ impl HaClient {
                 fmt_val(&wa["humidity"]),
                 fmt_val(&wa["wind_speed"]),
             ));
-            let fc = self.get_forecast();
+            let fc = Self::fetch_forecast_cached(agent, url, token, cache);
             if !fc.is_empty() {
                 lines.push(format!("Daily weather forecast:\n{}", fc));
             }
@@ -223,26 +270,51 @@ impl HaClient {
 
         let summary = lines.join("\n");
         if !summary.is_empty() {
-            self.summary_cache = Some((Instant::now(), summary.clone()));
-            if let Some(ref p) = self.cache_path {
+            cache.lock().unwrap().summary = Some((Instant::now(), summary.clone()));
+            if let Some(p) = cache_path {
                 let _ = std::fs::write(p, &summary);
             }
         }
-        summary
+        Some(summary)
     }
 
-    pub fn list_calendar_events_range(
-        &self,
+    pub fn get_summary(&mut self) -> String {
+        if !self.enabled() {
+            return String::new();
+        }
+        {
+            let guard = self.cache.lock().unwrap();
+            if let Some(until) = guard.down_until {
+                if Instant::now() < until {
+                    return self.load_disk_cache();
+                }
+            }
+            if let Some((ts, ref cached)) = guard.summary {
+                if ts.elapsed() < Duration::from_secs(45) {
+                    return cached.clone();
+                }
+            }
+        }
+        Self::refresh_summary_live(
+            &self.agent,
+            &self.url,
+            &self.token,
+            &self.cache,
+            self.cache_path.as_ref(),
+        )
+        .unwrap_or_else(|| self.load_disk_cache())
+    }
+
+    fn fetch_calendar_range_http(
+        agent: &ureq::Agent,
+        url: &str,
+        token: &str,
         start_ymd: &str,
         end_ymd: &str,
     ) -> Vec<(String, Option<String>, String)> {
-        if !self.enabled() {
-            return Vec::new();
-        }
-        let Ok(r) = self
-            .agent
-            .get(&format!("{}/api/calendars", self.url))
-            .set("Authorization", &format!("Bearer {}", self.token))
+        let Ok(r) = agent
+            .get(&format!("{}/api/calendars", url))
+            .set("Authorization", &format!("Bearer {}", token))
             .timeout(Duration::from_secs(3))
             .call()
         else {
@@ -256,11 +328,10 @@ impl HaClient {
         let mut out = Vec::new();
         for c in cals {
             let Some(eid) = c["entity_id"].as_str() else { continue };
-            let url = format!("{}/api/calendars/{}?start={}&end={}", self.url, eid, start, end);
-            if let Ok(er) = self
-                .agent
-                .get(&url)
-                .set("Authorization", &format!("Bearer {}", self.token))
+            let cal_url = format!("{}/api/calendars/{}?start={}&end={}", url, eid, start, end);
+            if let Ok(er) = agent
+                .get(&cal_url)
+                .set("Authorization", &format!("Bearer {}", token))
                 .timeout(Duration::from_secs(3))
                 .call()
             {
@@ -283,6 +354,43 @@ impl HaClient {
             }
         }
         out
+    }
+
+    pub fn list_calendar_events_range(
+        &self,
+        start_ymd: &str,
+        end_ymd: &str,
+    ) -> Vec<(String, Option<String>, String)> {
+        if !self.enabled() {
+            return Vec::new();
+        }
+        {
+            let guard = self.cache.lock().unwrap();
+            if let Some((ts, ref c_start, ref c_end, ref evs)) = guard.cal_range {
+                if ts.elapsed() < Duration::from_secs(120)
+                    && c_start.as_str() <= start_ymd
+                    && end_ymd <= c_end.as_str()
+                {
+                    return evs
+                        .iter()
+                        .filter(|(d, _, _)| d.as_str() >= start_ymd && d.as_str() <= end_ymd)
+                        .cloned()
+                        .collect();
+                }
+            }
+        }
+        let fetch_end = add_days_ymd(start_ymd, 35)
+            .filter(|e| e.as_str() >= end_ymd)
+            .unwrap_or_else(|| end_ymd.to_string());
+        let evs = Self::fetch_calendar_range_http(&self.agent, &self.url, &self.token, start_ymd, &fetch_end);
+        let filtered = evs
+            .iter()
+            .filter(|(d, _, _)| d.as_str() >= start_ymd && d.as_str() <= end_ymd)
+            .cloned()
+            .collect();
+        self.cache.lock().unwrap().cal_range =
+            Some((Instant::now(), start_ymd.to_string(), fetch_end, evs));
+        filtered
     }
 
     pub fn create_calendar_event(&self, title: &str, date_ymd: &str, time_hh_mm: Option<(u32, u32)>) -> bool {
@@ -322,13 +430,18 @@ impl HaClient {
                 "end_date": end_ymd,
             })
         };
-        self.agent
+        let ok = self
+            .agent
             .post(&format!("{}/api/services/calendar/create_event", self.url))
             .set("Authorization", &format!("Bearer {}", self.token))
             .timeout(Duration::from_secs(4))
             .send_json(payload)
             .map(|res| res.status() < 300)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if ok {
+            self.cache.lock().unwrap().cal_range = None;
+        }
+        ok
     }
 
     pub fn call_service(&self, domain: &str, service: &str, entity_id: &str, data: Option<&Value>) -> Value {
@@ -472,6 +585,16 @@ pub fn next_ist_timestamp_for_hh_mm(hh: u32, mm: u32, tomorrow_forced: bool) -> 
 
 /// Fetches phone battery %, charging state, and charger type from Home Assistant companion sensors.
 pub fn fetch_phone_battery_from_env() -> Option<(i64, String, String)> {
+    static BAT_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    static BAT_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, (i64, String, String))>>> =
+        std::sync::OnceLock::new();
+    let cache = BAT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((ts, ref val)) = *cache.lock().unwrap() {
+        if ts.elapsed() < Duration::from_secs(8) {
+            return Some(val.clone());
+        }
+    }
+
     let env_path = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir\.env");
     let raw = std::fs::read_to_string(env_path).ok()?;
     let mut url = String::new();
@@ -485,10 +608,12 @@ pub fn fetch_phone_battery_from_env() -> Option<(i64, String, String)> {
     if url.is_empty() || tok.is_empty() {
         return None;
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(450))
-        .timeout(Duration::from_millis(1200))
-        .build();
+    let agent = BAT_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(450))
+            .timeout(Duration::from_millis(900))
+            .build()
+    });
     let get_state = |eid: &str| -> Option<String> {
         let r = agent
             .get(&format!("{}/api/states/{}", url, eid))
@@ -501,7 +626,9 @@ pub fn fetch_phone_battery_from_env() -> Option<(i64, String, String)> {
     let lvl = get_state("sensor.gourav_s_phone_battery_level")?.parse::<f64>().ok()?.round() as i64;
     let state = get_state("sensor.gourav_s_phone_battery_state").unwrap_or_else(|| "unknown".into());
     let charger = get_state("sensor.gourav_s_phone_charger_type").unwrap_or_default();
-    Some((lvl, state, charger))
+    let res = (lvl, state, charger);
+    *cache.lock().unwrap() = Some((Instant::now(), res.clone()));
+    Some(res)
 }
 
 fn pick_writable_calendar_id(cals: &[Value]) -> Option<&str> {

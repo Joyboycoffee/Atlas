@@ -195,10 +195,10 @@ pub fn play_f32_wasapi(mono_pcm: &[f32], src_sr: u32) -> Result<(), String> {
         let expected_ms = ((mono_pcm.len() as u64 * 1000) / src_sr.max(1) as u64) + 1500;
         let deadline = Instant::now() + Duration::from_millis(expected_ms);
         while (std::ptr::read_volatile(&hdr.dw_flags) & 1) == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(4));
         }
         // Brief tail settle before returning to capture
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(15));
         waveOutReset(hwo);
         waveOutUnprepareHeader(hwo, &mut hdr, hdr_sz);
         waveOutClose(hwo);
@@ -276,32 +276,112 @@ pub fn format_for_speech(text: &str) -> String {
     out
 }
 
+fn split_tts_chunks(spoken: &str) -> Vec<String> {
+    let trimmed = spoken.trim();
+    if trimmed.len() <= 75 {
+        return vec![trimmed.to_string()];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'.' | b'!' | b'?') {
+            let next_is_space = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
+            let piece_len = i + 1 - start;
+            if next_is_space && piece_len >= 28 {
+                let seg = trimmed[start..=i].trim();
+                if !seg.is_empty() {
+                    parts.push(seg.to_string());
+                }
+                start = i + 1;
+                while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+                    start += 1;
+                }
+                i = start;
+                continue;
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    if start < trimmed.len() {
+        let rem = trimmed[start..].trim();
+        if !rem.is_empty() {
+            if rem.len() < 22 && !parts.is_empty() {
+                if let Some(last) = parts.last_mut() {
+                    last.push(' ');
+                    last.push_str(rem);
+                }
+            } else {
+                parts.push(rem.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        vec![trimmed.to_string()]
+    } else {
+        parts
+    }
+}
+
+fn fetch_tts_pcm(voice_port: u16, spoken_chunk: &str) -> Option<(Vec<f32>, u32)> {
+    let url = format!("http://127.0.0.1:{}/tts", voice_port);
+    let resp = shared_tts_agent()
+        .post(&url)
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(10))
+        .send_json(serde_json::json!({"text": spoken_chunk}))
+        .ok()?;
+    let sr: u32 = resp
+        .header("X-Sample-Rate")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32000);
+    let mut raw = Vec::new();
+    if resp.into_reader().read_to_end(&mut raw).is_ok() && raw.len() >= 100 {
+        let mono: Vec<f32> = raw
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect();
+        return Some((mono, sr));
+    }
+    None
+}
+
 pub fn speak_mimir(voice_port: u16, piper_exe: &str, model_onnx: &str, text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Ok(());
     }
     let spoken = format_for_speech(text);
-    let url = format!("http://127.0.0.1:{}/tts", voice_port);
-    if let Ok(resp) = shared_tts_agent()
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .timeout(Duration::from_secs(10))
-        .send_json(serde_json::json!({"text": spoken}))
-    {
-        let sr: u32 = resp
-            .header("X-Sample-Rate")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(32000);
-        let mut raw = Vec::new();
-        if resp.into_reader().read_to_end(&mut raw).is_ok() && raw.len() >= 100 {
-            let mono: Vec<f32> = raw
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-                .collect();
+    let chunks = split_tts_chunks(&spoken);
+    if chunks.len() <= 1 {
+        if let Some((mono, sr)) = fetch_tts_pcm(voice_port, &spoken) {
             return play_f32_wasapi(&mono, sr);
         }
+        return speak_piper_ryan(piper_exe, model_onnx, text);
     }
-    speak_piper_ryan(piper_exe, model_onnx, text)
+
+    // Pipeline multi-sentence TTS: play Sentence 1 immediately while background thread synthesizes Sentence 2+
+    let Some((first_pcm, first_sr)) = fetch_tts_pcm(voice_port, &chunks[0]) else {
+        return speak_piper_ryan(piper_exe, model_onnx, text);
+    };
+    let rest_chunks = chunks[1..].to_vec();
+    let (tx, rx) = mpsc::sync_channel::<Option<(Vec<f32>, u32)>>(4);
+    std::thread::spawn(move || {
+        for ch in rest_chunks {
+            if tx.send(fetch_tts_pcm(voice_port, &ch)).is_err() {
+                break;
+            }
+        }
+    });
+
+    play_f32_wasapi(&first_pcm, first_sr)?;
+    while let Ok(item) = rx.recv() {
+        if let Some((pcm, sr)) = item {
+            play_f32_wasapi(&pcm, sr)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn speak_piper_ryan(piper_exe: &str, model_onnx: &str, text: &str) -> Result<(), String> {
@@ -572,7 +652,6 @@ pub fn record_command_raw_opts(
     let mut silence_chunks = 0usize;
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
     let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 14);
-    let silence_limit = 25usize; // 25 * 80ms = 2.00s trailing silence guarantees >= 2s listening persistence
     let speech_thresh = (agc.baseline_raw_rms * 1.40).max(0.00080);
 
     while Instant::now() < hard_deadline {
@@ -611,6 +690,16 @@ pub fn record_command_raw_opts(
             silence_chunks = 0;
         } else if speech_started {
             silence_chunks += 1;
+            // Adaptive fast endpointing (80ms chunks): ~0.80s standby / ~0.96s advanced once phrase started
+            let silence_limit = if wait_secs <= 2 {
+                if speech_chunks >= 3 { 9 } else { 11 }
+            } else if wait_secs <= 8 {
+                if speech_chunks >= 4 { 10 } else { 12 }
+            } else if speech_chunks >= 4 {
+                12
+            } else {
+                14
+            };
             if silence_chunks >= silence_limit {
                 break;
             }
@@ -636,7 +725,7 @@ pub fn record_command_raw_opts(
 
 #[cfg(test)]
 mod tests {
-    use super::SoftMicAgc;
+    use super::{split_tts_chunks, SoftMicAgc};
 
     #[test]
     fn test_soft_mic_2x_boost_and_hpf() {
@@ -658,5 +747,16 @@ mod tests {
         assert!(r_tone > r_rumble * 1.2, "Expected HPF attenuation on rumble vs 1kHz tone");
         let b_peak = boosted.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(b_peak > 0.25 && b_peak <= 0.95);
+    }
+
+    #[test]
+    fn test_split_tts_chunks_pipelines_long_replies() {
+        assert_eq!(split_tts_chunks("Your phone is connected."), vec!["Your phone is connected."]);
+        let two = split_tts_chunks(
+            "Coming up on Wednesday, December 23, you have Hazarat Ali's Birthday. Next is Christmas Eve on December 24."
+        );
+        assert_eq!(two.len(), 2);
+        assert!(two[0].starts_with("Coming up"));
+        assert!(two[1].starts_with("Next is"));
     }
 }

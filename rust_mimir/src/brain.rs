@@ -592,6 +592,11 @@ impl MimirBrain {
             "max_tokens": max_tokens,
             "temperature": 0.25,
         });
+        if model == "qwen/qwen3.8-27b" {
+            body["reasoning_effort"] = json!("none");
+        } else if model.starts_with("openai/gpt-oss-") {
+            body["reasoning_effort"] = json!("low");
+        }
         if let Some(t) = tools {
             body["tools"] = t.clone();
         }
@@ -1040,14 +1045,14 @@ impl MimirBrain {
         messages.push(json!({"role": "user", "content": safe_user_text}));
         let tools = self.tools();
 
-        let models = ["qwen/qwen3.8-27b", "llama-3.3-70b-versatile", "openai/gpt-oss-20b"];
+        let models = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"];
         let mut last_err = String::new();
         for model in models {
             let mut convo = messages.clone();
             let mut ok_msg: Option<Value> = None;
             for step in 0..3 {
                 let pass_tools = if step < 2 { Some(&tools) } else { None };
-                match self.chat_completion(model, &convo, pass_tools, 340) {
+                match self.chat_completion(model, &convo, pass_tools, 240) {
                     Ok(msg) => {
                         if let Some(tcs) = msg["tool_calls"].as_array().cloned() {
                             if tcs.is_empty() {
