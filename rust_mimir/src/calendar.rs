@@ -158,13 +158,25 @@ impl CalendarManager {
         }
     }
 
-    /// Collects all events matching `target_ymd` across local store, ICS feeds, and HA calendars.
-    pub fn events_for_date(&self, target_ymd: &str, ha: Option<&HaClient>) -> Vec<(Option<String>, String)> {
-        let mut list: Vec<(Option<String>, String)> = Vec::new();
+    /// Collects all events in `[start_ymd, end_ymd]` across local store, ICS feeds, and HA calendars.
+    pub fn events_for_range(
+        &self,
+        start_ymd: &str,
+        days: i64,
+        ha: Option<&HaClient>,
+    ) -> Vec<(String, Option<String>, String)> {
+        let end_ymd = crate::ha::add_days_ymd(start_ymd, days.max(0))
+            .unwrap_or_else(|| start_ymd.to_string());
+        let mut list: Vec<(String, Option<String>, String)> = Vec::new();
         for ev in &self.events {
-            if ev.repeat_daily || ev.date_ymd == target_ymd {
+            let ymd = if ev.repeat_daily {
+                start_ymd.to_string()
+            } else {
+                ev.date_ymd.clone()
+            };
+            if ymd.as_str() >= start_ymd && ymd.as_str() <= end_ymd.as_str() {
                 let t = ev.time_hh_mm.map(|(h, m)| format_clock_12h(h, m));
-                list.push((t, ev.title.clone()));
+                list.push((ymd, t, ev.title.clone()));
             }
         }
         // Parse local .ics files in base_dir/calendars/
@@ -172,9 +184,17 @@ impl CalendarManager {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for entry in rd.flatten() {
                     let p = entry.path();
-                    if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("ics")).unwrap_or(false) {
+                    if p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("ics"))
+                        .unwrap_or(false)
+                    {
                         if let Ok(txt) = std::fs::read_to_string(&p) {
-                            list.extend(parse_ics_for_date(&txt, target_ymd));
+                            for item in parse_ics_for_range(&txt, start_ymd, &end_ymd) {
+                                if !list.iter().any(|(d, _, e)| d == &item.0 && e.eq_ignore_ascii_case(&item.2)) {
+                                    list.push(item);
+                                }
+                            }
                         }
                     }
                 }
@@ -188,19 +208,62 @@ impl CalendarManager {
         for url in &self.ics_urls {
             if let Ok(resp) = agent.get(url).call() {
                 if let Ok(txt) = resp.into_string() {
-                    list.extend(parse_ics_for_date(&txt, target_ymd));
+                    for item in parse_ics_for_range(&txt, start_ymd, &end_ymd) {
+                        if !list.iter().any(|(d, _, e)| d == &item.0 && e.eq_ignore_ascii_case(&item.2)) {
+                            list.push(item);
+                        }
+                    }
                 }
             }
         }
-        // Fetch Home Assistant calendar.* entities
+        // Fetch live Home Assistant calendar.* entities across the full range
         if let Some(h) = ha {
-            for (tm, title) in h.list_calendar_events_for_date(target_ymd) {
-                if !list.iter().any(|(_, existing)| existing.eq_ignore_ascii_case(&title)) {
-                    list.push((tm, title));
+            for (d, tm, title) in h.list_calendar_events_range(start_ymd, &end_ymd) {
+                if !list.iter().any(|(ed, _, existing)| ed == &d && existing.eq_ignore_ascii_case(&title)) {
+                    list.push((d, tm, title));
                 }
             }
         }
+        list.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
         list
+    }
+
+    pub fn events_for_date(&self, target_ymd: &str, ha: Option<&HaClient>) -> Vec<(Option<String>, String)> {
+        self.events_for_range(target_ymd, 0, ha)
+            .into_iter()
+            .map(|(_, tm, title)| (tm, title))
+            .collect()
+    }
+
+    pub fn upcoming_summary(
+        &self,
+        start_ymd: &str,
+        days: i64,
+        label: &str,
+        ha: Option<&HaClient>,
+        today_reminders: &[String],
+    ) -> String {
+        let items = self.events_for_range(start_ymd, days, ha);
+        let today = current_ist_ymd();
+        let tomorrow = current_ist_ymd_offset(1);
+        let mut parts = Vec::new();
+        for (ymd, tm, title) in items.iter().take(8) {
+            let d_str = format_ymd_spoken(ymd, &today, &tomorrow);
+            match tm {
+                Some(t) => parts.push(format!("On {}, {} at {}", d_str, title, t)),
+                None => parts.push(format!("On {}, {}", d_str, title)),
+            }
+        }
+        for r in today_reminders {
+            if !items.iter().any(|(_, _, t)| t.eq_ignore_ascii_case(r)) {
+                parts.push(format!("Today, {}", r));
+            }
+        }
+        if parts.is_empty() {
+            format!("You have no scheduled events {}.", label)
+        } else {
+            format!("Here is what is {}: {}.", label, parts.join("; "))
+        }
     }
 
     pub fn schedule_summary(&self, target_ymd: &str, label: &str, ha: Option<&HaClient>, extra_reminders: &[String]) -> String {
@@ -317,8 +380,41 @@ fn parse_ics_dtstart_ist(dtstart: &str) -> Option<(String, Option<String>)> {
     Some((dpart[0..8].to_string(), Some(format_clock_12h(hh as u32, mm as u32))))
 }
 
-fn parse_ics_for_date(ics: &str, target_ymd: &str) -> Vec<(Option<String>, String)> {
-    let target_compact = target_ymd.replace('-', "");
+fn format_ymd_spoken(ymd: &str, today: &str, tomorrow: &str) -> String {
+    if ymd == today {
+        return "today".to_string();
+    }
+    if ymd == tomorrow {
+        return "tomorrow".to_string();
+    }
+    let parts: Vec<&str> = ymd.split('-').collect();
+    if parts.len() == 3 {
+        let mo = parts[1].parse::<usize>().unwrap_or(0);
+        let da = parts[2].parse::<u32>().unwrap_or(0);
+        let months = [
+            "", "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ];
+        if (1..=12).contains(&mo) && da > 0 {
+            return format!("{} {}", months[mo], da);
+        }
+    }
+    ymd.to_string()
+}
+
+fn compact_to_dashed(c: &str) -> String {
+    if c.len() >= 8 {
+        format!("{}-{}-{}", &c[0..4], &c[4..6], &c[6..8])
+    } else {
+        c.to_string()
+    }
+}
+
+fn parse_ics_for_range(
+    ics: &str,
+    start_ymd: &str,
+    end_ymd: &str,
+) -> Vec<(String, Option<String>, String)> {
     let mut out = Vec::new();
     let mut in_ev = false;
     let mut summary = String::new();
@@ -333,8 +429,9 @@ fn parse_ics_for_date(ics: &str, target_ymd: &str) -> Vec<(Option<String>, Strin
         } else if line == "END:VEVENT" {
             if in_ev && !summary.is_empty() {
                 if let Some((ev_ymd_compact, tm)) = parse_ics_dtstart_ist(&dtstart) {
-                    if ev_ymd_compact == target_compact {
-                        out.push((tm, summary.clone()));
+                    let ev_ymd = compact_to_dashed(&ev_ymd_compact);
+                    if ev_ymd.as_str() >= start_ymd && ev_ymd.as_str() <= end_ymd {
+                        out.push((ev_ymd, tm, summary.clone()));
                     }
                 }
             }
@@ -356,11 +453,24 @@ fn parse_ics_for_date(ics: &str, target_ymd: &str) -> Vec<(Option<String>, Strin
     out
 }
 
+#[cfg(test)]
+fn parse_ics_for_date(ics: &str, target_ymd: &str) -> Vec<(Option<String>, String)> {
+    parse_ics_for_range(ics, target_ymd, target_ymd)
+        .into_iter()
+        .map(|(_, tm, sum)| (tm, sum))
+        .collect()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CalendarIntent {
     QuerySchedule {
         date_ymd: String,
         date_label: String,
+    },
+    QueryUpcoming {
+        start_ymd: String,
+        days: i64,
+        label: String,
     },
     AddEvent {
         title: String,
@@ -395,12 +505,14 @@ pub fn detect_calendar_intent(text: &str) -> Option<CalendarIntent> {
         return None;
     }
 
-    let (date_ymd, date_label) = if padded.contains(" tomorrow ") {
-        (current_ist_ymd_offset(1), "tomorrow".to_string())
+    let (date_ymd, date_label, explicit_day) = if padded.contains(" tomorrow ") {
+        (current_ist_ymd_offset(1), "tomorrow".to_string(), true)
     } else if padded.contains(" day after tomorrow ") {
-        (current_ist_ymd_offset(2), "the day after tomorrow".to_string())
+        (current_ist_ymd_offset(2), "the day after tomorrow".to_string(), true)
+    } else if padded.contains(" today ") {
+        (current_ist_ymd(), "today".to_string(), true)
     } else {
-        (current_ist_ymd(), "today".to_string())
+        (current_ist_ymd(), "today".to_string(), false)
     };
 
     if ["remove ", "delete ", "clear ", "cancel "]
@@ -431,6 +543,32 @@ pub fn detect_calendar_intent(text: &str) -> Option<CalendarIntent> {
             time_hh_mm,
             notify_phone,
             repeat_daily,
+        });
+    }
+
+    let wants_upcoming = !explicit_day
+        && (padded.contains(" incoming ")
+            || padded.contains(" upcoming ")
+            || padded.contains(" coming soon ")
+            || padded.contains(" coming up ")
+            || padded.contains(" soon ")
+            || padded.contains(" future ")
+            || padded.contains(" next ")
+            || padded.contains(" week ")
+            || padded.contains(" month ")
+            || padded.contains(" schedules ")
+            || padded.contains(" events ")
+            || padded.contains(" appointments "));
+    if wants_upcoming {
+        let (days, label) = if padded.contains(" week ") {
+            (7, "coming up this week".to_string())
+        } else {
+            (30, "coming up over the next 30 days".to_string())
+        };
+        return Some(CalendarIntent::QueryUpcoming {
+            start_ymd: current_ist_ymd(),
+            days,
+            label,
         });
     }
 
@@ -522,5 +660,18 @@ END:VCALENDAR
         );
         let xmas = parse_ics_for_date(ics, "2026-12-25");
         assert_eq!(xmas, vec![(None, "Christmas Day".to_string())]);
+
+        assert!(matches!(
+            super::detect_calendar_intent("uh can you tell me about my incoming schedules"),
+            Some(super::CalendarIntent::QueryUpcoming { days: 30, .. })
+        ));
+        assert!(matches!(
+            super::detect_calendar_intent("Can you tell me about the schedules coming soon?"),
+            Some(super::CalendarIntent::QueryUpcoming { days: 30, .. })
+        ));
+        assert!(matches!(
+            super::detect_calendar_intent("Can you tell me about today's schedule please?"),
+            Some(super::CalendarIntent::QuerySchedule { .. })
+        ));
     }
 }

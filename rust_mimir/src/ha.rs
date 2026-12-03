@@ -231,20 +231,19 @@ impl HaClient {
         summary
     }
 
-    pub fn list_calendar_events_for_date(&self, target_ymd: &str) -> Vec<(Option<String>, String)> {
+    pub fn list_calendar_events_range(
+        &self,
+        start_ymd: &str,
+        end_ymd: &str,
+    ) -> Vec<(String, Option<String>, String)> {
         if !self.enabled() {
             return Vec::new();
-        }
-        if let Some(until) = self.down_until {
-            if Instant::now() < until {
-                return Vec::new();
-            }
         }
         let Ok(r) = self
             .agent
             .get(&format!("{}/api/calendars", self.url))
             .set("Authorization", &format!("Bearer {}", self.token))
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
             .call()
         else {
             return Vec::new();
@@ -252,8 +251,8 @@ impl HaClient {
         let Ok(cals) = r.into_json::<Vec<Value>>() else {
             return Vec::new();
         };
-        let start = format!("{}T00:00:00%2B05:30", target_ymd);
-        let end = format!("{}T23:59:59%2B05:30", target_ymd);
+        let start = format!("{}T00:00:00%2B05:30", start_ymd);
+        let end = format!("{}T23:59:59%2B05:30", end_ymd);
         let mut out = Vec::new();
         for c in cals {
             let Some(eid) = c["entity_id"].as_str() else { continue };
@@ -262,7 +261,7 @@ impl HaClient {
                 .agent
                 .get(&url)
                 .set("Authorization", &format!("Bearer {}", self.token))
-                .timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(3))
                 .call()
             {
                 if let Ok(evs) = er.into_json::<Vec<Value>>() {
@@ -276,8 +275,9 @@ impl HaClient {
                             .or_else(|| ev["start"]["date"].as_str())
                             .or_else(|| ev["start"].as_str())
                             .unwrap_or("");
-                        let tm = parse_ha_event_time_ist(st);
-                        out.push((tm, summary));
+                        if let Some((ev_ymd, tm)) = parse_ha_event_ymd_time_ist(st, start_ymd) {
+                            out.push((ev_ymd, tm, summary));
+                        }
                     }
                 }
             }
@@ -527,10 +527,57 @@ fn parse_ymd(ymd: &str) -> Option<(i64, i64, i64)> {
     Some((y, m, d))
 }
 
-fn add_days_ymd(ymd: &str, delta_days: i64) -> Option<String> {
+pub(crate) fn add_days_ymd(ymd: &str, delta_days: i64) -> Option<String> {
     let (y, m, d) = parse_ymd(ymd)?;
     let (ny, nm, nd) = civil_from_days(days_from_civil(y, m, d) + delta_days);
     Some(format!("{:04}-{:02}-{:02}", ny, nm, nd))
+}
+
+fn parse_ha_event_ymd_time_ist(st: &str, fallback_ymd: &str) -> Option<(String, Option<String>)> {
+    let s = st.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let Some(tpos) = s.find('T') else {
+        let d = s.get(0..10).unwrap_or(fallback_ymd).to_string();
+        return Some((d, None));
+    };
+    let dpart = &s[..tpos];
+    let (y, m, d) = parse_ymd(dpart)?;
+    let tp = &s[tpos + 1..];
+    let hh = tp.get(0..2).and_then(|x| x.parse::<i64>().ok())?;
+    let mm = tp.get(3..5).and_then(|x| x.parse::<i64>().ok())?;
+    let rest = tp.get(5..).unwrap_or("");
+    let tz_off_mins = if rest.ends_with('Z') {
+        Some(0)
+    } else if let Some(sign_pos) = rest.find(['+', '-']) {
+        let sign = if &rest[sign_pos..sign_pos + 1] == "-" { -1 } else { 1 };
+        let tz = &rest[sign_pos + 1..];
+        let oh = tz.get(0..2).and_then(|x| x.parse::<i64>().ok());
+        let om = tz
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start_matches(':')
+            .get(0..2)
+            .and_then(|x| x.parse::<i64>().ok())
+            .or_else(|| tz.get(3..5).and_then(|x| x.parse::<i64>().ok()));
+        oh.zip(om).map(|(h, m)| sign * (h * 60 + m))
+    } else {
+        None
+    };
+
+    if let Some(off) = tz_off_mins {
+        let total_ist_mins = days_from_civil(y, m, d) * 1440 + hh * 60 + mm + (330 - off);
+        let (iy, im, id) = civil_from_days(total_ist_mins.div_euclid(1440));
+        let rem = total_ist_mins.rem_euclid(1440);
+        return Some((
+            format!("{:04}-{:02}-{:02}", iy, im, id),
+            Some(format_clock_12h((rem / 60) as u32, (rem % 60) as u32)),
+        ));
+    }
+    Some((
+        dpart.to_string(),
+        Some(format_clock_12h(hh as u32, mm as u32)),
+    ))
 }
 
 fn add_minutes_ymd_hm(ymd: &str, hh: u32, mm: u32, add_mins: i64) -> Option<(String, u32, u32)> {
@@ -546,6 +593,7 @@ fn add_minutes_ymd_hm(ymd: &str, hh: u32, mm: u32, add_mins: i64) -> Option<(Str
     ))
 }
 
+#[cfg(test)]
 fn parse_ha_event_time_ist(st: &str) -> Option<String> {
     let tpos = st.find('T')?;
     let tp = &st[tpos + 1..];

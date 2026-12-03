@@ -243,7 +243,9 @@ pub fn format_for_speech(text: &str) -> String {
         .replace('\u{2019}', "'")
         .replace('\u{2018}', "'")
         .replace(['\u{201C}', '\u{201D}'], "\"")
-        .replace(['\u{2014}', '\u{2013}'], ", ");
+        .replace(['\u{2014}', '\u{2013}'], ", ")
+        .replace(['\u{2010}', '\u{2011}', '\u{2012}', '\u{2015}'], "-")
+        .replace('\u{00A0}', " ");
     let text = cleaned.as_str();
     let mut out = String::with_capacity(text.len() + 8);
     let bytes = text.as_bytes();
@@ -251,16 +253,15 @@ pub fn format_for_speech(text: &str) -> String {
     while i < bytes.len() {
         let rem = &text[i..];
         let at_start = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if at_start && rem.len() >= 6 && rem[..6].eq_ignore_ascii_case("gourav") {
+        if at_start && rem.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("gourav")) {
             let after = bytes.get(i + 6).copied();
             if after.map_or(true, |b| !b.is_ascii_alphanumeric()) {
-                // Use possessive 's check if followed by 's cleanly; base IPA gɔːɹʌv ("Gawruv")
                 out.push_str("Gawruv");
                 i += 6;
                 continue;
             }
         }
-        if at_start && rem.len() >= 5 && rem[..5].eq_ignore_ascii_case("mimir") {
+        if at_start && rem.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("mimir")) {
             let after = bytes.get(i + 5).copied();
             if after.map_or(true, |b| !b.is_ascii_alphanumeric()) {
                 out.push_str("Mee-meer");

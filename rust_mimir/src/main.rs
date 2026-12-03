@@ -1418,6 +1418,10 @@ mod tests {
         );
         assert_eq!(audio::format_for_speech("gourav"), "Gawruv");
         assert_eq!(audio::format_for_speech("Mimir is ready"), "Mee-meer is ready");
+        assert_eq!(
+            audio::format_for_speech("Set a 10\u{2011}second timer, Mimir."),
+            "Set a 10-second timer, Mee-meer."
+        );
         assert_eq!(strip_wake_prefix("Hey Mimir, open Valorant"), "open Valorant");
         assert_eq!(
             strip_wake_prefix("Hey Mimir. What time is sunrise?"),
@@ -1716,6 +1720,16 @@ mod tests {
         assert_eq!(
             nectar::detect_nectar_intent("Check my phone stats"),
             Some(nectar::NectarQuery::PhoneStats)
+        );
+        assert_eq!(
+            nectar::detect_nectar_intent("Tell me about my phone's battery."),
+            Some(nectar::NectarQuery::PhoneStats)
+        );
+        assert_eq!(
+            nectar::detect_nectar_intent("Can you open Ampere app on my phone?"),
+            Some(nectar::NectarQuery::OpenPhoneApp {
+                target: "ampere".to_string()
+            })
         );
         assert_eq!(
             nectar::detect_nectar_intent("Open YouTube on my phone"),

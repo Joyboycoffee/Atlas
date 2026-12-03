@@ -529,7 +529,7 @@ fn collect_local_notifications(cfg: Option<&NectarApiConfig>) -> Vec<LocalNotifi
     items
 }
 
-fn nectar_agent_do(action: &str, args: Option<Value>) -> Result<Value, String> {
+fn nectar_agent_do_with_timeout(action: &str, args: Option<Value>, max_wait: Duration) -> Result<Value, String> {
     if cfg!(test)
         && matches!(
             action,
@@ -542,25 +542,53 @@ fn nectar_agent_do(action: &str, args: Option<Value>) -> Result<Value, String> {
         return Err("NectarLink agent CLI not found.".into());
     }
     let mut cmd = Command::new(NECTAR_AGENT_EXE);
-    cmd.args(["do", action, "--agent", "mimir"]);
+    cmd.args(["do", action, "--agent", "mimir"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
     if let Some(a) = args {
         cmd.args(["--args", &a.to_string()]);
     }
-    let out = cmd
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed launching nectarlink-agent: {}", e))?;
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let v: Value = serde_json::from_str(&raw).map_err(|_| {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if err.is_empty() { raw.clone() } else { err }
-    })?;
-    if v["ok"].as_bool() == Some(true) {
-        return Ok(v["result"].clone());
+
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("Failed reading nectarlink output: {}", e))?;
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let v: Value = serde_json::from_str(&raw).map_err(|_| {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if err.is_empty() { raw.clone() } else { err }
+                })?;
+                if v["ok"].as_bool() == Some(true) {
+                    return Ok(v["result"].clone());
+                }
+                let code = v["error"]["code"].as_str().unwrap_or("ERROR");
+                let msg = v["error"]["message"].as_str().unwrap_or("Unknown NectarLink error");
+                return Err(format!("{}: {}", code, msg));
+            }
+            Ok(None) => {
+                if start.elapsed() >= max_wait {
+                    // Detach background waiter so Mimir never freezes for 45-51s while NectarLink awaits UI click
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return Err("CONFIRM_PENDING: Check the NectarLink window to approve.".into());
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => return Err(format!("Failed polling nectarlink-agent: {}", e)),
+        }
     }
-    let code = v["error"]["code"].as_str().unwrap_or("ERROR");
-    let msg = v["error"]["message"].as_str().unwrap_or("Unknown NectarLink error");
-    Err(format!("{}: {}", code, msg))
+}
+
+fn nectar_agent_do(action: &str, args: Option<Value>) -> Result<Value, String> {
+    nectar_agent_do_with_timeout(action, args, Duration::from_secs(12))
 }
 
 fn adb_exe_path() -> Option<PathBuf> {
@@ -575,19 +603,56 @@ fn adb_exe_path() -> Option<PathBuf> {
 
 fn adb_first_serial() -> Option<String> {
     let adb = adb_exe_path()?;
-    let out = Command::new(adb)
+    let parse_online = |stdout: &[u8]| -> Option<String> {
+        let txt = String::from_utf8_lossy(stdout);
+        for line in txt.lines().skip(1) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 && parts[1] == "device" {
+                return Some(parts[0].to_string());
+            }
+        }
+        None
+    };
+
+    if let Ok(out) = Command::new(&adb)
         .args(["devices"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    {
+        if out.status.success() {
+            if let Some(s) = parse_online(&out.stdout) {
+                return Some(s);
+            }
+        }
     }
-    let txt = String::from_utf8_lossy(&out.stdout);
-    for line in txt.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 && parts[1] == "device" {
-            return Some(parts[0].to_string());
+
+    // Auto-discover & connect paired Android Wireless Debugging endpoint over mDNS
+    if let Ok(mdns) = Command::new(&adb)
+        .args(["mdns", "services"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let txt = String::from_utf8_lossy(&mdns.stdout);
+        for line in txt.lines() {
+            if line.contains("_adb-tls-connect._tcp") {
+                if let Some(addr) = line.split_whitespace().find(|t| t.contains(':')) {
+                    let _ = Command::new(&adb)
+                        .args(["connect", addr])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                    if let Ok(re_out) = Command::new(&adb)
+                        .args(["devices"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                    {
+                        if re_out.status.success() {
+                            if let Some(s) = parse_online(&re_out.stdout) {
+                                return Some(s);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     None
@@ -739,6 +804,17 @@ fn known_android_package(app_low: &str) -> Option<&'static str> {
         "reddit" => Some("com.reddit.frontpage"),
         "twitter" | "x" => Some("com.twitter.android"),
         "amazon" => Some("in.amazon.mShop.android.shopping"),
+        "ampere" => Some("com.gombosdev.ampere"),
+        "gpay" | "google pay" => Some("com.google.android.apps.nbu.paisa.user"),
+        "phonepe" => Some("com.phonepe.app"),
+        "home assistant" => Some("io.homeassistant.companion.android"),
+        "gallery" => Some("com.miui.gallery"),
+        "notes" => Some("com.miui.notes"),
+        "snapchat" => Some("com.snapchat.android"),
+        "play store" => Some("com.android.vending"),
+        "gemini" => Some("com.google.android.apps.bard"),
+        "vlc" => Some("org.videolan.vlc"),
+        "steam" => Some("com.valvesoftware.android.steam.community"),
         _ => None,
     }
 }
@@ -794,6 +870,39 @@ fn adb_open_app(target: &str) -> Result<String, String> {
         }
     }
     let package = pkg.ok_or_else(|| format!("Package for '{}' not found on phone via ADB", target))?;
+    if let Ok(res) = Command::new(&adb)
+        .args([
+            "-s",
+            &serial,
+            "shell",
+            "cmd",
+            "package",
+            "resolve-activity",
+            "--brief",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            &package,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if let Some(comp) = String::from_utf8_lossy(&res.stdout)
+            .lines()
+            .rev()
+            .find(|l| l.contains('/'))
+            .map(|l| l.trim().to_string())
+        {
+            if let Ok(launch) = Command::new(&adb)
+                .args(["-s", &serial, "shell", "am", "start", "-n", &comp])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if launch.status.success() {
+                    return Ok(format!("Opening {} on your phone via Wireless ADB.", target));
+                }
+            }
+        }
+    }
     let out = Command::new(&adb)
         .args(["-s", &serial, "shell", "monkey", "-p", &package, "-c", "android.intent.category.LAUNCHER", "1"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -866,7 +975,7 @@ fn open_phone_app(target: &str) -> String {
     }
 
     if let Some(url) = known_android_app_url(&low) {
-        return match nectar_agent_do("link.open", Some(json!({"url": url}))) {
+        return match nectar_agent_do_with_timeout("link.open", Some(json!({"url": url})), Duration::from_millis(1800)) {
             Ok(_) => format!("Sent {} to open on your phone via Nectar Link.", target),
             Err(e) => format_nectar_error_for_user(&format!("opening {} on your phone", target), &e),
         };
@@ -875,8 +984,8 @@ fn open_phone_app(target: &str) -> String {
     match nectar_agent_do("mirror.apps", None) {
         Ok(v) => {
             if let Some((app_name, pkg)) = find_mirror_app(&v, &low) {
-                return match nectar_agent_do("mirror.open", Some(json!({"app": pkg}))) {
-                    Ok(_) => format!("Opening {} from your phone in Nectar Link.", app_name),
+                return match nectar_agent_do_with_timeout("mirror.open", Some(json!({"app": pkg})), Duration::from_millis(1800)) {
+                    Ok(_) => format!("Opening {} from your phone in Nectar Link's PC mirror window (for launching directly on your phone screen, turn on Wireless Debugging so I can connect ADB).", app_name),
                     Err(e) => format_nectar_error_for_user(&format!("opening {}", app_name), &e),
                 };
             }
@@ -1134,7 +1243,12 @@ pub fn detect_nectar_intent(text: &str) -> Option<NectarQuery> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() || c == '.' { c } else { ' ' })
         .collect();
-    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = cleaned
+        .split_whitespace()
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if norm.is_empty() {
         return None;
     }
@@ -1170,6 +1284,8 @@ pub fn detect_nectar_intent(text: &str) -> Option<NectarQuery> {
         || padded.contains(" battery ")
         || padded.contains(" charging ")
         || padded.contains(" charge ")
+        || padded.contains(" percentage ")
+        || padded.contains(" percent ")
         || padded.contains(" health ");
     if asks_stats && (padded.contains(" all device") || padded.contains(" all the stats ") || padded.contains(" device stats ") || padded.contains(" stats of the device ") || padded.contains(" stats of my device") || padded.contains(" both devices ")) {
         return Some(NectarQuery::AllDeviceStats);
@@ -1237,11 +1353,12 @@ pub fn handle_nectar_query_local(query: NectarQuery) -> (String, bool) {
                 if txt.is_empty() {
                     ("Your Nectar Link synced clipboard is currently empty.".into(), true)
                 } else if txt.len() > 180 {
+                    let preview: String = txt.chars().take(120).collect();
                     (
                         format!(
                             "Your Nectar Link clipboard has {} characters. It starts with: {}",
                             txt.len(),
-                            format_digits_for_speech(&txt[..120])
+                            format_digits_for_speech(&preview)
                         ),
                         true,
                     )

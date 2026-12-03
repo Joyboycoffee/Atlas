@@ -831,6 +831,20 @@ impl MimirBrain {
                     }
                     sum
                 }
+                CalendarIntent::QueryUpcoming { start_ymd, days, label } => {
+                    let extra = self.timer_mgr.lock().unwrap().today_reminders_labels();
+                    let sum = self.calendar_mgr.lock().unwrap().upcoming_summary(
+                        &start_ymd,
+                        days,
+                        &label,
+                        Some(&self.ha),
+                        &extra,
+                    );
+                    if sum.to_ascii_lowercase().contains("restore point") {
+                        self.pending_schedule_restore = true;
+                    }
+                    sum
+                }
                 CalendarIntent::AddEvent { title, date_ymd, time_hh_mm, notify_phone, repeat_daily } => {
                     let conf = self.calendar_mgr.lock().unwrap().add_event(
                         &title,

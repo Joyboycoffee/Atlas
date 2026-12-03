@@ -151,16 +151,19 @@ impl VoskWakeSpotter {
             } else if let Some(pt) = v["partial"].as_str() {
                 let words: Vec<&str> = pt.split_whitespace().collect();
                 if let Some((wlen, has_trailing)) = Self::match_word_slice(&words, None, false) {
-                    self.partial_streak = self.partial_streak.saturating_add(1);
-                    if (wlen == 3 && (has_trailing || self.partial_streak >= 2))
-                        || (wlen == 2 && self.partial_streak >= 2)
-                    {
+                    if wlen == 3 && has_trailing {
+                        self.partial_streak = self.partial_streak.saturating_add(1);
+                        if self.partial_streak >= 2 {
+                            self.partial_streak = 0;
+                            (self.fn_reset)(self.rec);
+                            return Some(WakeHit {
+                                tag: "HeyMimir".to_string(),
+                                has_trailing_speech: true,
+                            });
+                        }
+                    } else {
+                        // Let non-trailing wakes resolve cleanly in done/finalize_speech (240ms) with word confidences
                         self.partial_streak = 0;
-                        (self.fn_reset)(self.rec);
-                        return Some(WakeHit {
-                            tag: "HeyMimir".to_string(),
-                            has_trailing_speech: has_trailing,
-                        });
                     }
                 } else {
                     self.partial_streak = 0;
@@ -195,7 +198,7 @@ impl VoskWakeSpotter {
                 && matches!(words[i + 1], "mi" | "my" | "me" | "may")
                 && matches!(words[i + 2], "mere" | "mirror" | "meer")
             {
-                let ok = confs.map_or(true, |c| c[i] >= 0.45 && c[i + 1] >= 0.18 && c[i + 2] >= 0.25);
+                let ok = confs.map_or(true, |c| c[i] >= 0.46 && c[i + 1] >= 0.18 && c[i + 2] >= 0.25);
                 if ok {
                     return Some((3, words.len() > i + 3));
                 }
@@ -212,9 +215,9 @@ impl VoskWakeSpotter {
                     if words.get(i + 2).map_or(false, |&w| matches!(w, "of" | "in" | "for" | "this" | "at" | "on")) {
                         continue;
                     }
-                    (0.50, 0.45)
+                    (0.55, 0.38)
                 } else {
-                    (0.45, 0.28)
+                    (0.48, 0.28)
                 };
                 let ok = confs.map_or(true, |c| c[i] >= min_c0 && c[i + 1] >= min_c1);
                 if ok {
