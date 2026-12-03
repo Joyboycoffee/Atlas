@@ -382,13 +382,15 @@ impl NeuralWakeSpotter {
             return None;
         }
 
+        let eff_thresh = self.threshold.max(0.72);
+
         // Keep evaluating for 480ms (6 chunks) after speech stops so trailing silence alignment hits peak cleanly!
         let rms_sq: f32 = clean_chunk.iter().map(|&s| s * s).sum::<f32>() / clean_chunk.len() as f32;
         if rms_sq >= 0.00045 * 0.00045 {
             self.active_hangover = 6;
         } else if self.active_hangover > 0 {
             self.active_hangover -= 1;
-        } else if self.prev_prob < self.threshold * 0.70 {
+        } else if self.prev_prob < eff_thresh * 0.70 {
             self.prev_prob = 0.0;
             self.peak_prob = 0.0;
             self.consec_hits = 0;
@@ -398,18 +400,18 @@ impl NeuralWakeSpotter {
         let prob = self.current_prob();
         self.peak_prob = self.peak_prob.max(prob);
 
-        if prob >= self.threshold * 0.78 {
+        if prob >= eff_thresh * 0.78 {
             self.consec_hits = self.consec_hits.saturating_add(1);
         } else {
             self.consec_hits = 0;
-            if prob < self.threshold * 0.55 {
+            if prob < eff_thresh * 0.55 {
                 self.peak_prob = 0.0;
             }
         }
 
-        // Trigger immediately on strong confidence (>= threshold + 0.12) or >= threshold confirmed across 2 windows
-        let strong_single = prob >= (self.threshold + 0.12).min(0.92);
-        let confirmed_double = self.consec_hits >= 2 && self.peak_prob >= self.threshold;
+        // Trigger immediately only on extreme confidence (>=0.94) or >= eff_thresh confirmed across 2 windows
+        let strong_single = prob >= 0.94;
+        let confirmed_double = self.consec_hits >= 2 && self.peak_prob >= eff_thresh;
         let triggered = strong_single || confirmed_double;
 
         let out = if triggered {

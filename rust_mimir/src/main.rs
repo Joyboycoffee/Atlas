@@ -414,8 +414,8 @@ fn is_non_command_after_wake(cleaned_cmd: &str, samples_len: usize) -> bool {
     if trimmed.len() <= 1 {
         return true;
     }
-    // Decline short non-verbal/chime Whisper artifacts (<0.80s) silently without calling LLM or TTS
-    if samples_len <= 12800 {
+    // Decline short non-verbal/chime Whisper hallucinations silently (2.0s trailing silence adds 32,000 samples)
+    if samples_len <= 56000 {
         let lower = trimmed.to_ascii_lowercase();
         const FILLERS: &[&str] = &[
             "oh",
@@ -449,9 +449,9 @@ fn is_non_command_after_wake(cleaned_cmd: &str, samples_len: usize) -> bool {
     false
 }
 
-/// Borderline neural wake detections (<0.85 confidence) vetoed ONLY when unconstrained offline Vosk
-/// clearly transcribes 3+ ordinary TV/chatter words with zero wake-like phonetics.
-fn is_clearly_non_wake_tv_speech(vosk_txt: &str) -> bool {
+/// Borderline neural wake detections (<0.94 confidence) vetoed ONLY when unconstrained offline Vosk
+/// clearly transcribes multiple ordinary TV/chatter words with zero wake-like phonetics.
+fn is_clearly_non_wake_tv_speech(vosk_txt: &str, min_words: usize) -> bool {
     let words: Vec<String> = vosk_txt
         .split_whitespace()
         .map(|w| {
@@ -460,11 +460,11 @@ fn is_clearly_non_wake_tv_speech(vosk_txt: &str) -> bool {
         })
         .filter(|w| !w.is_empty())
         .collect();
-    if words.len() < 3 {
+    if words.len() < min_words {
         return false;
     }
     !words.iter().any(|w| {
-        matches!(w.as_str(), "hey" | "hay" | "hi" | "a" | "ai")
+        matches!(w.as_str(), "hey" | "hay" | "hi")
             || w.contains("mim")
             || w.contains("meem")
             || w.contains("mem")
@@ -895,7 +895,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     kws.reset();
                     continue;
                 }
-                if hit.peak_prob < 0.85 {
+                if hit.peak_prob < 0.94 {
                     let pre_pcm: Vec<f32> = pre_buf
                         .iter()
                         .rev()
@@ -906,8 +906,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         .flat_map(|(c, _)| c.iter().copied())
                         .collect();
                     let pre_norm = normalize_peak(&pre_pcm);
+                    let min_chatter_words = if hit.peak_prob < 0.85 { 3 } else { 4 };
                     if let Ok(v_txt) = spotter.transcribe_offline_f32(&pre_norm) {
-                        if is_clearly_non_wake_tv_speech(&v_txt) {
+                        if is_clearly_non_wake_tv_speech(&v_txt, min_chatter_words) {
                             log_line(
                                 base,
                                 &format!(
@@ -2155,15 +2156,16 @@ mod tests {
 
         assert!(is_non_command_after_wake("", 6400));
         assert!(is_non_command_after_wake("Oh.", 6400));
-        assert!(is_non_command_after_wake("you", 8000));
-        assert!(is_non_command_after_wake("Thank you.", 9600));
-        assert!(!is_non_command_after_wake("stop", 6400));
-        assert!(!is_non_command_after_wake("time", 6400));
-        assert!(!is_non_command_after_wake("status", 8000));
-        assert!(is_clearly_non_wake_tv_speech("and here we see s frank hunter approaching"));
-        assert!(!is_clearly_non_wake_tv_speech("hey may mere open valorant"));
-        assert!(!is_clearly_non_wake_tv_speech("hey mirror"));
-        assert!(!is_clearly_non_wake_tv_speech(""));
+        assert!(is_non_command_after_wake("you", 38400));
+        assert!(is_non_command_after_wake("Thank you.", 39680));
+        assert!(!is_non_command_after_wake("stop", 38400));
+        assert!(!is_non_command_after_wake("time", 38400));
+        assert!(!is_non_command_after_wake("status", 38400));
+        assert!(is_clearly_non_wake_tv_speech("and here we see s frank hunter approaching", 3));
+        assert!(is_clearly_non_wake_tv_speech("like basically we can do a quick test", 4));
+        assert!(!is_clearly_non_wake_tv_speech("hey may mere open valorant", 3));
+        assert!(!is_clearly_non_wake_tv_speech("hey mirror", 3));
+        assert!(!is_clearly_non_wake_tv_speech("", 3));
 
         // 2. Empty 2.0s after wake -> record_command_raw must return None cleanly in ~2.0s ("nothing said")
         let (tx_empty, rx_empty) = std::sync::mpsc::sync_channel(64);
