@@ -195,37 +195,46 @@ pub fn extract_first_youtube_video_id(html: &str) -> Option<String> {
     None
 }
 
-pub fn resolve_youtube_top_video_url(query: &str) -> (String, bool) {
+pub fn resolve_youtube_top_video_url_http(query: &str) -> (String, bool) {
     let search_url = format!("https://www.youtube.com/results?search_query={}", url_encode(query));
-    if cfg!(test) {
-        return (search_url, false);
-    }
     let Ok(resp) = shared_media_agent()
         .get(&search_url)
         .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .set("Accept-Language", "en-US,en;q=0.9")
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
         .call()
     else {
         return (search_url, false);
     };
 
     let mut reader = resp.into_reader();
-    let mut buf = Vec::with_capacity(256 * 1024);
+    // YouTube places ytInitialData ("videoRenderer") around 850 KB - 1.3 MB into the HTML
+    let mut buf = Vec::with_capacity(1200 * 1024);
     let mut chunk = [0u8; 32 * 1024];
-    while buf.len() < 512 * 1024 {
+    while buf.len() < 2_500_000 {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let scan_from = buf.len().saturating_sub(96);
                 buf.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&buf);
-                if let Some(vid) = extract_first_youtube_video_id(&text) {
+                let tail = String::from_utf8_lossy(&buf[scan_from..]);
+                if let Some(vid) = extract_first_youtube_video_id(&tail) {
                     return (format!("https://www.youtube.com/watch?v={}", vid), true);
                 }
             }
         }
     }
     (search_url, false)
+}
+
+pub fn resolve_youtube_top_video_url(query: &str) -> (String, bool) {
+    if cfg!(test) {
+        return (
+            format!("https://www.youtube.com/results?search_query={}", url_encode(query)),
+            false,
+        );
+    }
+    resolve_youtube_top_video_url_http(query)
 }
 
 fn find_spotify_hwnd() -> Option<isize> {
@@ -329,18 +338,22 @@ fn spawn_spotify_search_and_play(query: String) {
             return;
         };
         // Allow Chromium/React UI to finish mounting on cold launch
-        std::thread::sleep(Duration::from_millis(if was_visible { 260 } else { 1500 }));
+        std::thread::sleep(Duration::from_millis(if was_visible { 280 } else { 2500 }));
         attach_and_focus_hwnd(h);
-        std::thread::sleep(Duration::from_millis(180));
+        if unsafe { GetForegroundWindow() } != h as HWND {
+            std::thread::sleep(Duration::from_millis(160));
+            attach_and_focus_hwnd(h);
+        }
+        std::thread::sleep(Duration::from_millis(200));
         // Spotify Desktop Ctrl+K focuses Quick Search; typing + Enter plays top result
         tap_ctrl_key(0x4B); // 'K'
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(280));
         tap_ctrl_key(0x41); // 'A' (clear any prior text)
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(50));
         tap_vk(0x08, 1); // Backspace
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(50));
         send_unicode_text(query.trim());
-        std::thread::sleep(Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(1100));
         tap_vk(VK_RETURN, 1);
     });
 }
@@ -1506,44 +1519,51 @@ pub fn open_brave_timer(base_dir: &Path, secs: u64, label: &str) {
     let _ = execute_pc_action("open_url", Some(&url), None);
 }
 
-fn clean_conversational_phrase(norm: &str) -> &str {
-    let mut clean = norm.trim();
-    // Strip conversational prefixes
-    for prefix in [
-        "can you please ",
-        "could you please ",
-        "would you please ",
-        "can you ",
-        "could you ",
-        "would you ",
-        "will you ",
-        "please ",
-        "hey mimir please ",
-        "hey mimir ",
-        "mimir please ",
-        "mimir ",
-        "you can ",
-        "i want you to ",
-        "go ahead and ",
-    ] {
-        if clean.starts_with(prefix) {
-            clean = clean[prefix.len()..].trim();
+fn clean_conversational_phrase(norm: &str) -> String {
+    let mut cur = crate::brain::strip_wake_prefix(norm).to_ascii_lowercase();
+    for _ in 0..3 {
+        let prev_len = cur.len();
+        cur = crate::brain::strip_wake_prefix(&cur).to_ascii_lowercase();
+        let mut clean = cur.trim();
+        for prefix in [
+            "can you please ",
+            "could you please ",
+            "would you please ",
+            "can you ",
+            "could you ",
+            "would you ",
+            "will you ",
+            "please ",
+            "hey mimir please ",
+            "hey mimir ",
+            "mimir please ",
+            "mimir ",
+            "you can ",
+            "i want you to ",
+            "go ahead and ",
+        ] {
+            if let Some(rest) = clean.strip_prefix(prefix) {
+                clean = rest.trim();
+            }
+        }
+        for suffix in [
+            " please",
+            " for me",
+            " there",
+            " on my pc",
+            " right now",
+            " now",
+        ] {
+            if let Some(rest) = clean.strip_suffix(suffix) {
+                clean = rest.trim();
+            }
+        }
+        cur = clean.to_string();
+        if cur.len() == prev_len {
+            break;
         }
     }
-    // Strip trailing conversational suffixes
-    for suffix in [
-        " please",
-        " for me",
-        " there",
-        " on my pc",
-        " right now",
-        " now",
-    ] {
-        if clean.ends_with(suffix) {
-            clean = clean[..clean.len() - suffix.len()].trim();
-        }
-    }
-    clean
+    cur
 }
 
 fn normalize_song_query(raw: &str) -> &str {
@@ -1589,7 +1609,8 @@ enum BrowserIntent {
 }
 
 fn extract_browser_intent(norm: &str) -> Option<BrowserIntent> {
-    let clean = clean_conversational_phrase(norm);
+    let clean_owned = clean_conversational_phrase(norm);
+    let clean = clean_owned.as_str();
 
     let is_yt = clean.contains("youtube") || clean.contains("youtube.com");
 
@@ -1718,7 +1739,18 @@ fn extract_browser_intent(norm: &str) -> Option<BrowserIntent> {
 }
 
 fn extract_spotify_song_query(clean: &str) -> Option<String> {
-    let song = if let Some(rest) = clean.strip_prefix("play ") {
+    let explicit_prefix = clean
+        .strip_prefix("open spotify and play ")
+        .or_else(|| clean.strip_prefix("launch spotify and play "))
+        .or_else(|| clean.strip_prefix("start spotify and play "))
+        .or_else(|| clean.strip_prefix("on spotify play "))
+        .or_else(|| clean.strip_prefix("spotify play "));
+    let candidate = if let Some(q) = explicit_prefix {
+        normalize_song_query(q)
+    } else {
+        let rest = clean
+            .strip_prefix("play ")
+            .or_else(|| clean.find(" play ").map(|i| clean[i + 6..].trim()))?;
         let mut found = None;
         for pat in [" on spotify", " in spotify", " from spotify"] {
             if let Some(q) = rest.strip_suffix(pat) {
@@ -1727,22 +1759,12 @@ fn extract_spotify_song_query(clean: &str) -> Option<String> {
             }
         }
         found?
-    } else if let Some(q) = clean
-        .strip_prefix("open spotify and play ")
-        .or_else(|| clean.strip_prefix("launch spotify and play "))
-        .or_else(|| clean.strip_prefix("start spotify and play "))
-        .or_else(|| clean.strip_prefix("on spotify play "))
-        .or_else(|| clean.strip_prefix("spotify play "))
-    {
-        normalize_song_query(q)
-    } else {
-        return None;
     };
 
-    if is_generic_resume_media_query(song) {
+    if is_generic_resume_media_query(candidate) {
         None
     } else {
-        Some(song.to_string())
+        Some(candidate.to_string())
     }
 }
 
@@ -1786,7 +1808,7 @@ pub fn detect_pc_intent(text: &str) -> Option<String> {
 
     // 1. Compound: Spotify Play a Specific Song OR Open Spotify & Resume
     if padded.contains(" spotify ") && (padded.contains(" resume ") || padded.contains(" play ") || padded.contains(" playing ")) {
-        if let Some(song) = extract_spotify_song_query(clean_phrase) {
+        if let Some(song) = extract_spotify_song_query(&clean_phrase) {
             let _ = execute_pc_action("spotify_play", Some(&song), None);
             return Some(format!("Playing {} on Spotify now.", song));
         }
@@ -2079,10 +2101,33 @@ mod pc_tests {
             Some("Resuming playback.".to_string())
         );
         assert_eq!(
+            detect_pc_intent("Hey Meme, can you play Starboy on Spotify?"),
+            Some("Playing starboy on Spotify now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("Hey Mimia, play Starboy."),
+            Some("Playing starboy on Spotify now.".to_string())
+        );
+        assert_eq!(
+            detect_pc_intent("Hey, me, me. Hey, me, me. Play Starboy."),
+            Some("Playing starboy on Spotify now.".to_string())
+        );
+        assert_eq!(
+            crate::brain::strip_wake_prefix("Hey, me, me. Hey, me, me. Play Starboy."),
+            "Play Starboy."
+        );
+        assert_eq!(
             extract_first_youtube_video_id(
                 r#"{"videoRenderer":{"videoId":"xizN47Box_Y","title":{"runs":[{"text":"Starboy"}]}}}"#
             ),
             Some("xizN47Box_Y".to_string())
+        );
+        let (yt_url, direct_watch) = resolve_youtube_top_video_url_http("starboy");
+        println!("Live YouTube top video resolution -> direct_watch={}, url={}", direct_watch, yt_url);
+        assert!(
+            direct_watch && yt_url.starts_with("https://www.youtube.com/watch?v="),
+            "Expected direct YouTube watch URL, got: {}",
+            yt_url
         );
     }
 }

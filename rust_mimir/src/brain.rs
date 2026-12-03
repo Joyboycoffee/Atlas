@@ -360,16 +360,36 @@ pub fn strip_wake_prefix(text: &str) -> String {
         "hey may-mere",
         "hey may mere",
         "hey me mere",
+        "hey mimi here",
+        "hey, me, me",
+        "hey me, me",
+        "hey me me",
+        "hey, meme",
+        "hey meme",
+        "hey, memea",
+        "hey memea",
+        "hey, mimia",
+        "hey mimia",
+        "hey, mimi",
+        "hey mimi",
+        "hey, mamaya",
+        "hey mamaya",
+        "hey mimmir",
         "hey memer",
         "hey mimr",
+        "hi mimi",
+        "hi mimia",
+        "hi meme",
         "mee-meer",
         "meemir",
         "memeir",
         "may mere",
         "me mere",
+        "mimia",
+        "memea",
         "mimir",
     ];
-    for _ in 0..2 {
+    for _ in 0..4 {
         let lower = cur.to_ascii_lowercase();
         let mut stripped = false;
         for p in wake_phrases {
