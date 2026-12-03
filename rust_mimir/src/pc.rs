@@ -23,9 +23,10 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VK_CONTROL, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-    VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_RETURN, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    keybd_event, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LWIN,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_RETURN,
+    VK_SHIFT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -263,44 +264,77 @@ fn attach_and_focus_hwnd(hwnd_val: isize) {
     }
 }
 
-fn tap_ctrl_key(vk: u16) {
+fn tap_vk_with_scan(vk: u16) {
     unsafe {
-        keybd_event(VK_CONTROL as u8, 0, 0, 0);
-        keybd_event(vk as u8, 0, 0, 0);
-        keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
-        keybd_event(VK_CONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
+        let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u8;
+        keybd_event(vk as u8, scan, 0, 0);
+        std::thread::sleep(Duration::from_millis(18));
+        keybd_event(vk as u8, scan, KEYEVENTF_KEYUP, 0);
     }
 }
 
-fn send_unicode_text(text: &str) {
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
-    for code_unit in text.encode_utf16() {
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0,
-                    wScan: code_unit,
-                    dwFlags: KEYEVENTF_UNICODE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0,
-                    wScan: code_unit,
-                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
+fn tap_ctrl_key(vk: u16) {
+    unsafe {
+        let ctrl_scan = MapVirtualKeyW(VK_CONTROL as u32, MAPVK_VK_TO_VSC) as u8;
+        let key_scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u8;
+        keybd_event(VK_CONTROL as u8, ctrl_scan, 0, 0);
+        keybd_event(vk as u8, key_scan, 0, 0);
+        std::thread::sleep(Duration::from_millis(18));
+        keybd_event(vk as u8, key_scan, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_CONTROL as u8, ctrl_scan, KEYEVENTF_KEYUP, 0);
     }
-    if !inputs.is_empty() {
+}
+
+fn send_keyboard_text(text: &str) {
+    for code_unit in text.encode_utf16() {
+        let mapped = unsafe { VkKeyScanW(code_unit) };
+        if mapped != -1 {
+            let vk = (mapped & 0xFF) as u8;
+            let shift = (mapped >> 8) & 0xFF;
+            if (shift & 6) == 0 {
+                unsafe {
+                    let shift_scan = MapVirtualKeyW(VK_SHIFT as u32, MAPVK_VK_TO_VSC) as u8;
+                    let key_scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u8;
+                    if (shift & 1) != 0 {
+                        keybd_event(VK_SHIFT as u8, shift_scan, 0, 0);
+                    }
+                    keybd_event(vk, key_scan, 0, 0);
+                    std::thread::sleep(Duration::from_millis(10));
+                    keybd_event(vk, key_scan, KEYEVENTF_KEYUP, 0);
+                    if (shift & 1) != 0 {
+                        keybd_event(VK_SHIFT as u8, shift_scan, KEYEVENTF_KEYUP, 0);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+        }
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: code_unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: code_unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
         unsafe {
             SendInput(
                 inputs.len() as u32,
@@ -308,6 +342,7 @@ fn send_unicode_text(text: &str) {
                 std::mem::size_of::<INPUT>() as i32,
             );
         }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -327,7 +362,7 @@ fn spawn_spotify_search_and_play(query: String) {
         let _ = shell_open(&launch_target, None);
 
         let mut hwnd = None;
-        for _ in 0..32 {
+        for _ in 0..36 {
             if let Some(h) = find_spotify_hwnd() {
                 hwnd = Some(h);
                 break;
@@ -337,24 +372,20 @@ fn spawn_spotify_search_and_play(query: String) {
         let Some(h) = hwnd else {
             return;
         };
-        // Allow Chromium/React UI to finish mounting on cold launch
-        std::thread::sleep(Duration::from_millis(if was_visible { 280 } else { 2500 }));
+        // Allow Chromium/React UI & shortcuts to finish mounting on cold launch
+        std::thread::sleep(Duration::from_millis(if was_visible { 350 } else { 3500 }));
         attach_and_focus_hwnd(h);
         if unsafe { GetForegroundWindow() } != h as HWND {
-            std::thread::sleep(Duration::from_millis(160));
+            std::thread::sleep(Duration::from_millis(200));
             attach_and_focus_hwnd(h);
         }
-        std::thread::sleep(Duration::from_millis(200));
-        // Spotify Desktop Ctrl+K focuses Quick Search; typing + Enter plays top result
+        std::thread::sleep(Duration::from_millis(250));
+        // Spotify Desktop Ctrl+K focuses Quick Search; wait for modal input, type hardware VKs + Enter
         tap_ctrl_key(0x4B); // 'K'
-        std::thread::sleep(Duration::from_millis(280));
-        tap_ctrl_key(0x41); // 'A' (clear any prior text)
-        std::thread::sleep(Duration::from_millis(50));
-        tap_vk(0x08, 1); // Backspace
-        std::thread::sleep(Duration::from_millis(50));
-        send_unicode_text(query.trim());
-        std::thread::sleep(Duration::from_millis(1100));
-        tap_vk(VK_RETURN, 1);
+        std::thread::sleep(Duration::from_millis(550));
+        send_keyboard_text(query.trim());
+        std::thread::sleep(Duration::from_millis(1350));
+        tap_vk_with_scan(VK_RETURN);
     });
 }
 
