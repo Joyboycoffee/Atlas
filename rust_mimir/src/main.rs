@@ -35,7 +35,7 @@ use std::net::TcpListener;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -56,7 +56,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDOK, IMAGE_ICON,
     LR_DEFAULTCOLOR, MB_ICONWARNING, MB_OK, MB_SYSTEMMODAL, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 #[link(name = "kernel32")]
@@ -77,6 +77,7 @@ const ID_OPEN_HA: usize = 1003;
 const ID_TOGGLE_PRIVATE: usize = 1004;
 const ID_OPEN_LOG: usize = 1005;
 const ID_EXIT: usize = 1006;
+const ID_TOGGLE_MUTE: usize = 1007;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AntigravityNotification {
@@ -93,6 +94,9 @@ struct SharedState {
     manual_trigger: AtomicBool,
     advanced_mode: AtomicBool,
     private_mode: AtomicBool,
+    muted: AtomicBool,
+    icon_active: AtomicUsize,
+    icon_muted: AtomicUsize,
     base_dir: PathBuf,
     ha_url: String,
     voice_port: u16,
@@ -175,21 +179,35 @@ fn run_goodnight(ssh_alias: &str, base: &Path) {
     log_line(base, "Good Night triggered (10s PC timer + HP server poweroff).");
 }
 
-fn set_tray_tip(hwnd: HWND, state: &SharedState) {
-    let st = state.status.lock().unwrap().clone();
-    let adv = state.advanced_mode.load(Ordering::Relaxed);
-    let priv_on = state.private_mode.load(Ordering::Relaxed);
-    let tip = match (priv_on, adv) {
+fn format_tray_tip(st: &str, muted: bool, priv_on: bool, adv: bool) -> String {
+    if muted {
+        return format!("Mimir [MUTED - left-click to unmute] ({})", st);
+    }
+    match (priv_on, adv) {
         (true, true) => format!("Mimir [PRIVATE + ADV] ({})", st),
         (true, false) => format!("Mimir [PRIVATE OFFLINE] ({})", st),
         (false, true) => format!("Mimir [ADVANCED LIVE] ({})", st),
         (false, false) => format!("Mimir ({})", st),
-    };
+    }
+}
+
+fn set_tray_tip(hwnd: HWND, state: &SharedState) {
+    let st = state.status.lock().unwrap().clone();
+    let muted = state.muted.load(Ordering::Relaxed);
+    let adv = state.advanced_mode.load(Ordering::Relaxed);
+    let priv_on = state.private_mode.load(Ordering::Relaxed);
+    let tip = format_tray_tip(&st, muted, priv_on, adv);
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
-    nid.uFlags = NIF_TIP;
+    let icon_ptr = if muted {
+        state.icon_muted.load(Ordering::Relaxed)
+    } else {
+        state.icon_active.load(Ordering::Relaxed)
+    } as HICON;
+    nid.uFlags = if icon_ptr.is_null() { NIF_TIP } else { NIF_TIP | NIF_ICON };
+    nid.hIcon = icon_ptr;
     for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
         *dst = src;
     }
@@ -303,6 +321,7 @@ fn start_health_http(port: u16, shared: Arc<SharedState>) {
                 serde_json::json!(shared.advanced_mode.load(Ordering::Relaxed));
             snap["private_mode"] =
                 serde_json::json!(shared.private_mode.load(Ordering::Relaxed));
+            snap["muted"] = serde_json::json!(shared.muted.load(Ordering::Relaxed));
             snap["nectar_link"] = nectar::nectar_health_summary();
             snap["timers"] = serde_json::json!(shared.timer_mgr.lock().unwrap().list_timers());
             let body = snap.to_string();
@@ -631,6 +650,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         update_status("listening");
 
         let mut pre_buf: VecDeque<(Vec<f32>, f32)> = VecDeque::with_capacity(55);
+        let mut was_muted = false;
 
         while !shared.stop.load(Ordering::Relaxed) {
             let adv_on = shared.advanced_mode.load(Ordering::Relaxed);
@@ -644,6 +664,39 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     "listening"
                 }
             };
+
+            if shared.muted.load(Ordering::Relaxed) {
+                if !was_muted {
+                    was_muted = true;
+                    pre_buf.clear();
+                    kws.reset();
+                    spotter.reset();
+                    shared.manual_trigger.store(false, Ordering::SeqCst);
+                    update_status("muted");
+                }
+                match mic.rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(_) => {
+                        while mic.rx.try_recv().is_ok() {}
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        log_line(base, "Mic stream disconnected, reopening...");
+                        break;
+                    }
+                }
+                continue;
+            } else if was_muted {
+                was_muted = false;
+                while mic.rx.try_recv().is_ok() {}
+                pre_buf.clear();
+                kws.reset();
+                spotter.reset();
+                update_status(if adv_on {
+                    if priv_on { "private + adv" } else { "advanced live" }
+                } else {
+                    standby_label()
+                });
+            }
 
             // 1. Check expired timers / recurring alarms & push phone notifications
             let expired_timers = shared.timer_mgr.lock().unwrap().poll_expired();
@@ -1197,13 +1250,14 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
     log_line(base, "Mimir voice worker exited.");
 }
 
-fn load_mimir_tray_icon(hinst: HANDLE) -> HICON {
+fn load_mimir_tray_icon(hinst: HANDLE, muted: bool) -> HICON {
     unsafe {
         let cx = GetSystemMetrics(SM_CXSMICON).max(16);
         let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+        let res_id: usize = if muted { 2 } else { 1 };
         let res_icon = LoadImageW(
             hinst,
-            1 as *const u16,
+            res_id as *const u16,
             IMAGE_ICON,
             cx,
             cy,
@@ -1221,7 +1275,7 @@ fn load_mimir_tray_icon(hinst: HANDLE) -> HICON {
 
         let bg_brush = CreateBrushIndirect(&LOGBRUSH {
             lbStyle: 0,
-            lbColor: 0x00261309,
+            lbColor: if muted { 0x000A0A28 } else { 0x00261309 },
             lbHatch: 0,
         });
         let rc = windows_sys::Win32::Foundation::RECT {
@@ -1233,10 +1287,13 @@ fn load_mimir_tray_icon(hinst: HANDLE) -> HICON {
         FillRect(hdc_mem, &rc, bg_brush);
         DeleteObject(bg_brush);
 
-        let ring_pen = CreatePen(PS_SOLID as i32, 3, 0x00FFE100);
+        // COLORREF is 0x00BBGGRR: crimson red when muted, golden yellow when active
+        let ring_color = if muted { 0x001818E0 } else { 0x0000D4FF };
+        let inner_color = if muted { 0x002828FF } else { 0x0018E0FF };
+        let ring_pen = CreatePen(PS_SOLID as i32, 3, ring_color);
         let inner_brush = CreateBrushIndirect(&LOGBRUSH {
             lbStyle: 0,
-            lbColor: 0x00FFD812,
+            lbColor: inner_color,
             lbHatch: 0,
         });
         let p_old = SelectObject(hdc_mem, ring_pen);
@@ -1266,6 +1323,17 @@ fn load_mimir_tray_icon(hinst: HANDLE) -> HICON {
 
 static GLOBAL_STATE: OnceLock<Arc<SharedState>> = OnceLock::new();
 
+fn toggle_tray_mute_state(st: &SharedState) -> bool {
+    // Flip muted atomically and return new state
+    !st.muted.fetch_xor(true, Ordering::SeqCst)
+}
+
+unsafe fn toggle_tray_mute_ui(hwnd: HWND, st: &SharedState) {
+    let next = toggle_tray_mute_state(st);
+    log_line(&st.base_dir, &format!("Tray Mute -> {}", next));
+    set_tray_tip(hwnd, st);
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1275,12 +1343,16 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_TRAYICON => {
             let ev = lparam as u32;
-            if ev == WM_LBUTTONDBLCLK {
+            if ev == WM_LBUTTONUP {
                 if let Some(st) = GLOBAL_STATE.get() {
-                    st.manual_trigger.store(true, Ordering::SeqCst);
+                    toggle_tray_mute_ui(hwnd, st);
                 }
             } else if ev == WM_RBUTTONUP {
                 let hmenu = CreatePopupMenu();
+                let is_muted = GLOBAL_STATE
+                    .get()
+                    .map(|s| s.muted.load(Ordering::Relaxed))
+                    .unwrap_or(false);
                 let adv = GLOBAL_STATE
                     .get()
                     .map(|s| s.advanced_mode.load(Ordering::Relaxed))
@@ -1294,6 +1366,12 @@ unsafe extern "system" fn wnd_proc(
                     MF_STRING,
                     ID_LISTEN_NOW,
                     to_wide("Listen Now (Hey Mimir)").as_ptr(),
+                );
+                AppendMenuW(
+                    hmenu,
+                    MF_STRING | if is_muted { MF_CHECKED } else { MF_UNCHECKED },
+                    ID_TOGGLE_MUTE,
+                    to_wide(if is_muted { "Unmute" } else { "Mute" }).as_ptr(),
                 );
                 AppendMenuW(
                     hmenu,
@@ -1343,7 +1421,14 @@ unsafe extern "system" fn wnd_proc(
             let id = wparam & 0xFFFF;
             if let Some(st) = GLOBAL_STATE.get() {
                 match id {
-                    ID_LISTEN_NOW => st.manual_trigger.store(true, Ordering::SeqCst),
+                    ID_LISTEN_NOW => {
+                        if st.muted.swap(false, Ordering::SeqCst) {
+                            log_line(&st.base_dir, "Tray Mute -> false (Listen Now clicked)");
+                            set_tray_tip(hwnd, st);
+                        }
+                        st.manual_trigger.store(true, Ordering::SeqCst);
+                    }
+                    ID_TOGGLE_MUTE => toggle_tray_mute_ui(hwnd, st),
                     ID_TOGGLE_ADVANCED => {
                         let prev = st.advanced_mode.load(Ordering::Relaxed);
                         st.advanced_mode.store(!prev, Ordering::SeqCst);
@@ -1434,6 +1519,9 @@ fn main() {
         manual_trigger: AtomicBool::new(false),
         advanced_mode: AtomicBool::new(false),
         private_mode: AtomicBool::new(false),
+        muted: AtomicBool::new(false),
+        icon_active: AtomicUsize::new(0),
+        icon_muted: AtomicUsize::new(0),
         base_dir: base_dir.clone(),
         ha_url,
         voice_port,
@@ -1480,14 +1568,17 @@ fn main() {
         );
         *shared.hwnd.lock().unwrap() = hwnd as usize;
 
-        let icon = load_mimir_tray_icon(hinst);
+        let icon_active = load_mimir_tray_icon(hinst, false);
+        let icon_muted = load_mimir_tray_icon(hinst, true);
+        shared.icon_active.store(icon_active as usize, Ordering::Relaxed);
+        shared.icon_muted.store(icon_muted as usize, Ordering::Relaxed);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = icon;
+        nid.hIcon = icon_active;
         let tip = "Mimir (starting)";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
             *dst = src;
@@ -1504,7 +1595,12 @@ fn main() {
         log_line(&shared.base_dir, "Mimir UI loop exited.");
         nid.uFlags = 0;
         Shell_NotifyIconW(NIM_DELETE, &nid);
-        DestroyIcon(icon);
+        if !icon_active.is_null() {
+            DestroyIcon(icon_active);
+        }
+        if !icon_muted.is_null() {
+            DestroyIcon(icon_muted);
+        }
     }
 }
 
@@ -2056,6 +2152,9 @@ mod tests {
             manual_trigger: AtomicBool::new(false),
             advanced_mode: AtomicBool::new(false),
             private_mode: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            icon_active: AtomicUsize::new(0),
+            icon_muted: AtomicUsize::new(0),
             base_dir: PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir"),
             ha_url: "".into(),
             voice_port: 9878,
@@ -2255,5 +2354,35 @@ mod tests {
             "1.12s pause cut off early! len={} samples (<64000)",
             rec.len()
         );
+    }
+
+    #[test]
+    fn test_tray_mute_toggle_and_tooltip() {
+        let st = SharedState {
+            status: Mutex::new("listening".into()),
+            mic_name: Mutex::new("TestMic".into()),
+            last_backend: Mutex::new("groq".into()),
+            stop: AtomicBool::new(false),
+            manual_trigger: AtomicBool::new(false),
+            advanced_mode: AtomicBool::new(false),
+            private_mode: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            icon_active: AtomicUsize::new(0),
+            icon_muted: AtomicUsize::new(0),
+            base_dir: PathBuf::from("."),
+            ha_url: String::new(),
+            voice_port: 9878,
+            hwnd: Mutex::new(0),
+            timer_mgr: Arc::new(Mutex::new(TimerManager::new())),
+            pending_announcements: Mutex::new(VecDeque::new()),
+        };
+
+        assert!(!st.muted.load(Ordering::Relaxed));
+        assert_eq!(format_tray_tip("listening", false, false, false), "Mimir (listening)");
+        assert!(toggle_tray_mute_state(&st));
+        assert!(st.muted.load(Ordering::Relaxed));
+        assert!(format_tray_tip("muted", true, false, false).contains("MUTED"));
+        assert!(!toggle_tray_mute_state(&st));
+        assert!(!st.muted.load(Ordering::Relaxed));
     }
 }

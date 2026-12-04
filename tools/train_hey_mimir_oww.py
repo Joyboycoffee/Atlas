@@ -54,6 +54,9 @@ EVAL_DIR = Path(
 ASSETS_DIR = REPO_ROOT / "rust_mimir" / "assets"
 OUT_HEAD_BIN = ASSETS_DIR / "hey_mimir_oww_head.bin"
 OUT_OWW_VECTORS = ASSETS_DIR / "oww_test_vectors.json"
+GOURAV_MANIFEST = Path(
+    r"C:\Users\Gourav\.gemini\antigravity\brain\8cdcd2c7-27fb-4390-9254-d00f6629b497\scratch\gourav_segments_manifest.json"
+)
 
 SR = 16000
 
@@ -275,6 +278,42 @@ def apply_eq_noise(w: np.ndarray, rng: random.Random, snr_range=(6.0, 38.0)) -> 
     return np.clip(w, -0.98, 0.98).astype(np.float32)
 
 
+def apply_rust_hpf_2x(w: np.ndarray) -> np.ndarray:
+    """Replicate SoftMicAgc's 100Hz high-pass filter + 2x software gain from rust_mimir/src/audio.rs."""
+    if len(w) == 0:
+        return w.astype(np.float32)
+    out = np.empty_like(w, dtype=np.float32)
+    prev_in = float(w[0])
+    prev_out = 0.0
+    for i in range(len(w)):
+        x = float(w[i])
+        hp = 0.961 * (prev_out + x - prev_in)
+        prev_in = x
+        prev_out = hp
+        out[i] = max(-0.98, min(0.98, hp * 2.0))
+    return out
+
+
+def make_room_floor(n_samples: int, rng: random.Random, real_room_pool: np.ndarray | None = None) -> np.ndarray:
+    """Generate realistic microphone ambient floor (0.0002-0.0045 RMS) or exact zeros ~20% of the time."""
+    if n_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+    if rng.random() < 0.20:
+        return np.zeros(n_samples, dtype=np.float32)
+    if real_room_pool is not None and len(real_room_pool) >= n_samples + 160 and rng.random() < 0.55:
+        st = rng.randint(0, len(real_room_pool) - n_samples)
+        bed = real_room_pool[st : st + n_samples].copy()
+        rms = float(np.sqrt(np.mean(bed ** 2))) + 1e-6
+        target_rms = 10.0 ** rng.uniform(-3.7, -2.4)
+        return (bed * (target_rms / rms)).astype(np.float32)
+    bed = np.random.normal(0.0, 1.0, n_samples).astype(np.float32)
+    if rng.random() < 0.65:
+        bed = np.convolve(bed, [0.25, 0.5, 0.25], mode="same").astype(np.float32)
+    rms = float(np.sqrt(np.mean(bed ** 2))) + 1e-6
+    target_rms = 10.0 ** rng.uniform(-3.7, -2.4)
+    return (bed * (target_rms / rms)).astype(np.float32)
+
+
 class OWWEmbedder:
     def __init__(self, mel_onnx: Path, emb_onnx: Path):
         opts = ort.SessionOptions()
@@ -362,16 +401,46 @@ def synth_local_kokoro_piper_adversarial():
     return clips
 
 
+def tighten_real_clip(clip: np.ndarray) -> np.ndarray:
+    """Trim leading/trailing silence from a segmented real mic utterance."""
+    if len(clip) < 320:
+        return clip.astype(np.float32)
+    w_rms = np.array([np.sqrt(np.mean(clip[i : i + 160] ** 2)) for i in range(0, len(clip) - 160 + 1, 160)])
+    mx = float(np.max(w_rms)) if len(w_rms) else 0.0
+    nz = np.where(w_rms >= max(0.005, mx * 0.12))[0]
+    if len(nz) == 0:
+        return clip.astype(np.float32)
+    s = max(0, int(nz[0] - 2) * 160)
+    e = min(len(clip), int(nz[-1] + 4) * 160)
+    return clip[s:e].astype(np.float32)
+
+
+def load_gourav_room_pool() -> np.ndarray | None:
+    """Extract pure idle room-noise bed (174.5s-183.0s) from recording if available."""
+    if not GOURAV_MANIFEST.exists():
+        return None
+    m = json.loads(GOURAV_MANIFEST.read_text(encoding="utf-8"))
+    wav_p = Path(m["wav_path"])
+    if not wav_p.exists():
+        return None
+    wav, sr_w = sf.read(wav_p, dtype="float32")
+    if sr_w != SR:
+        wav = resample_to_16k(wav, sr_w)
+    # 174.5s..183.0s verified silent gap between seg 72 (ends 173.82s) and seg 73 (starts 183.81s)
+    return wav[int(174.5 * SR) : int(183.0 * SR)].astype(np.float32)
+
+
 def build_training_embeddings(emb_extractor: OWWEmbedder, edge_data: dict):
     feat_cache = CACHE_DIR / "oww_train_embeds_v2.pt"
     if feat_cache.exists():
         print(f"Loading cached OWW positive/adversarial embeddings from {feat_cache}")
         return torch.load(feat_cache, weights_only=False)
 
-    print("Extracting Google speech embeddings (96-dim) with full >=1.75s pre-context & stride-1 hard negatives...")
+    print("Extracting Google speech embeddings (96-dim) across multi-accent TTS & adversarial negatives...")
     t0 = time.time()
-    rng = random.Random(20261203)
-    np.random.seed(20261203)
+    rng = random.Random(20261204)
+    np.random.seed(20261204)
+    room_pool = load_gourav_room_pool()
 
     base_corpus = torch.load(CACHE_DIR / "base_corpus_v5.pt", weights_only=False)
     extra_root = CACHE_DIR / "extra_engines"
@@ -431,31 +500,36 @@ def build_training_embeddings(emb_extractor: OWWEmbedder, edge_data: dict):
             w = base_w.copy() if a_i == 0 else apply_eq_noise(base_w, rng)
             if a_i == 0:
                 w = (w / (float(np.max(np.abs(w))) + 1e-6) * rng.uniform(0.08, 0.45)).astype(np.float32)
+            elif rng.random() < 0.35:
+                w = apply_rust_hpf_2x(w)
 
-            # CRITICAL: lead >= 28000 (1.75s) guarantees i_start >= 0 for ANY clip length so zero short wakes are dropped!
-            lead = np.zeros(rng.randint(28000, 34000), dtype=np.float32)
+            # Explicit 4x 20ms phase jitter + realistic ambient room noise floor!
+            phase = ((idx + a_i) % 4) * 320 + rng.randint(-80, 80)
+            lead_len = 29440 + phase + rng.randint(0, 2560)
+            lead = make_room_floor(lead_len, rng, room_pool)
             add_cont = (a_i % 2 == 1) and len(cont_wavs) > 0
             if add_cont:
                 cw = apply_eq_noise(rng.choice(cont_wavs), rng, snr_range=(12.0, 40.0))
-                gap = np.zeros(rng.randint(0, 3600), dtype=np.float32)
-                full = np.concatenate([lead, w, gap, cw, np.zeros(16000, dtype=np.float32)])
+                gap = make_room_floor(rng.randint(0, 3600), rng, room_pool)
+                tail = make_room_floor(16000, rng, room_pool)
+                full = np.concatenate([lead, w, gap, cw, tail])
             else:
-                full = np.concatenate([lead, w, np.zeros(18000, dtype=np.float32)])
+                tail = make_room_floor(18000, rng, room_pool)
+                full = np.concatenate([lead, w, tail])
             wake_end_sample = len(lead) + len(w)
 
-            if rng.random() < 0.25 and len(adv_neg_wavs) > 0:
+            if rng.random() < 0.30 and len(adv_neg_wavs) > 0:
                 bw = apply_eq_noise(rng.choice(adv_neg_wavs), rng)
-                pre_avail = max(0, len(lead) - 2400)
+                pre_avail = max(0, len(lead) - rng.randint(3200, 12800))
                 if pre_avail > 3200 and len(bw) > 3200:
                     take = min(pre_avail, len(bw))
-                    full[:take] += bw[-take:] * rng.uniform(0.3, 0.8)
+                    full[:take] += bw[-take:] * rng.uniform(0.3, 0.85)
 
             embs = emb_extractor.wav_f32_to_embs(full, pre_pad=0, post_pad=0)
             if len(embs) < 16:
                 continue
             target_i_float = (wake_end_sample - 12160) / 1280.0 - 15.0
             got_any = False
-            # Tight alignment matching Hey Jarvis peak offsets (0, +1, +2)
             for off in (0, 1, 2):
                 i_start = int(round(target_i_float)) + off
                 if 0 <= i_start and i_start + 16 <= len(embs):
@@ -464,12 +538,14 @@ def build_training_embeddings(emb_extractor: OWWEmbedder, edge_data: dict):
             if not got_any:
                 skipped_pos += 1
 
-    # Stride-1 adversarial negative windows across >=1.75s zero/noise context so EVERY misalignment is trained!
+    # Stride-1 adversarial negative windows with both zero-floor and real ambient room beds
     adv_neg_windows = []
     for nw in adv_neg_wavs:
         for a_i in range(2):
             w = apply_eq_noise(nw, rng) if a_i == 1 else (nw / (float(np.max(np.abs(nw))) + 1e-6) * rng.uniform(0.08, 0.45)).astype(np.float32)
-            embs = emb_extractor.wav_f32_to_embs(w, pre_pad=28000, post_pad=22000)
+            lead = make_room_floor(28000, rng, room_pool) if a_i == 1 else np.zeros(28000, dtype=np.float32)
+            tail = make_room_floor(22000, rng, room_pool) if a_i == 1 else np.zeros(22000, dtype=np.float32)
+            embs = emb_extractor.wav_f32_to_embs(np.concatenate([lead, w, tail]), pre_pad=0, post_pad=0)
             for i in range(0, max(0, len(embs) - 16 + 1)):
                 adv_neg_windows.append(embs[i : i + 16])
     for _, pw in pos_wavs[:240]:
@@ -482,8 +558,86 @@ def build_training_embeddings(emb_extractor: OWWEmbedder, edge_data: dict):
     pos_arr = np.stack(pos_windows).astype(np.float16)
     neg_arr = np.stack(adv_neg_windows).astype(np.float16)
     torch.save({"pos": pos_arr, "adv_neg": neg_arr}, feat_cache)
-    print(f"Extracted OWW v2 embeddings in {time.time() - t0:.1f}s: pos={pos_arr.shape} (skipped={skipped_pos}), adv_neg={neg_arr.shape}")
+    print(f"Extracted OWW v3 embeddings in {time.time() - t0:.1f}s: pos={pos_arr.shape} (skipped={skipped_pos}), adv_neg={neg_arr.shape}")
     return {"pos": pos_arr, "adv_neg": neg_arr}
+
+
+def build_gourav_voice_embeddings(emb_extractor: OWWEmbedder):
+    """Build strictly train-split personalized embeddings from Gourav's recording (zero held-out leakage)."""
+    if not GOURAV_MANIFEST.exists():
+        return None
+    g_cache = CACHE_DIR / "gourav_voice_embeds_v2.pt"
+    if g_cache.exists():
+        print(f"Loading cached Gourav personalized train embeddings from {g_cache}")
+        return torch.load(g_cache, weights_only=False)
+
+    manifest = json.loads(GOURAV_MANIFEST.read_text(encoding="utf-8"))
+    wav, sr_w = sf.read(manifest["wav_path"], dtype="float32")
+    if sr_w != SR:
+        wav = resample_to_16k(wav, sr_w)
+    segs = manifest["segs"]
+    train_pos_ids = manifest["train_pos_ids"]
+    train_neg_ids = manifest["train_neg_ids"]
+    room_pool = load_gourav_room_pool()
+
+    train_pos_clips = [tighten_real_clip(wav[segs[i][0] : segs[i][1]]) for i in train_pos_ids]
+    train_neg_clips = []
+    for ni in train_neg_ids:
+        s0, e0 = segs[ni]
+        s_trim = s0 + 1280
+        e_trim = e0 - 1280
+        if e_trim - s_trim >= 4000:
+            train_neg_clips.append(wav[s_trim:e_trim].astype(np.float32))
+
+    rng = random.Random(20261206)
+    np.random.seed(20261206)
+    t0 = time.time()
+    real_pos_wins = []
+    real_neg_wins = []
+
+    print(f"Extracting Gourav train-only embeddings (pos_takes={len(train_pos_clips)}, neg_segs={len(train_neg_clips)}) across 4 phases & HPF+2x...")
+    for base_w in train_pos_clips:
+        for a_i in range(8):
+            w = base_w.copy() if (a_i % 2 == 0) else apply_rust_hpf_2x(base_w)
+            if a_i >= 4:
+                w = apply_eq_noise(w, rng, snr_range=(22.0, 42.0))
+            else:
+                w = (w * rng.uniform(0.15, 1.0)).astype(np.float32)
+
+            phase = (a_i % 4) * 320
+            lead = np.zeros(28800 + phase, dtype=np.float32) if (a_i % 2 == 0) else make_room_floor(28800 + phase, rng, room_pool)
+            tail = np.zeros(18000, dtype=np.float32) if (a_i % 2 == 0) else make_room_floor(18000, rng, room_pool)
+
+            if a_i in (2, 6) and len(train_neg_clips) > 0:
+                cw = rng.choice(train_neg_clips)[:24000]
+                full = np.concatenate([lead, w, np.zeros(rng.randint(400, 3200), dtype=np.float32), cw, tail])
+            else:
+                full = np.concatenate([lead, w, tail])
+            wake_end_sample = len(lead) + len(w)
+
+            embs = emb_extractor.wav_f32_to_embs(full, pre_pad=0, post_pad=0)
+            if len(embs) < 16:
+                continue
+            target_i_float = (wake_end_sample - 12160) / 1280.0 - 15.0
+            for off in (0, 1, 2):
+                i_start = int(round(target_i_float)) + off
+                if 0 <= i_start and i_start + 16 <= len(embs):
+                    real_pos_wins.append(embs[i_start : i_start + 16])
+
+    for nw in train_neg_clips:
+        for a_i in range(4):
+            w = nw.copy() if a_i == 0 else (apply_rust_hpf_2x(nw) if a_i == 1 else apply_eq_noise(nw, rng, snr_range=(16.0, 38.0)))
+            lead = make_room_floor(28800 + (a_i % 4) * 320, rng, room_pool)
+            tail = make_room_floor(22000, rng, room_pool)
+            embs = emb_extractor.wav_f32_to_embs(np.concatenate([lead, w, tail]), pre_pad=0, post_pad=0)
+            for i in range(0, max(0, len(embs) - 16 + 1)):
+                real_neg_wins.append(embs[i : i + 16])
+
+    rp = np.stack(real_pos_wins).astype(np.float16)
+    rn = np.stack(real_neg_wins).astype(np.float16)
+    torch.save({"real_pos": rp, "real_neg": rn}, g_cache)
+    print(f"Extracted Gourav personalized embeddings v2 in {time.time() - t0:.1f}s: real_pos={rp.shape}, real_neg={rn.shape}")
+    return {"real_pos": rp, "real_neg": rn}
 
 
 class HeyMimirOWWHead(nn.Module):
@@ -520,6 +674,33 @@ def score_clip_streaming(model, emb_extractor: OWWEmbedder, wav_f32: np.ndarray,
     return float(np.max(probs))
 
 
+def sim_rust_probs(probs: np.ndarray, thresh: float = 0.88) -> list[tuple[int, float, int]]:
+    consec = 0
+    peak = 0.0
+    cooldown = 0
+    fires = []
+    for idx, p in enumerate(probs):
+        if cooldown > 0:
+            cooldown -= 1
+            consec = 0
+            peak = 0.0
+            continue
+        pf = float(p)
+        peak = max(peak, pf)
+        if pf >= thresh * 0.90:
+            consec += 1
+        else:
+            consec = 0
+            if pf < thresh * 0.55:
+                peak = 0.0
+        if (consec >= 3 and peak >= thresh) or (consec >= 2 and pf >= 0.975 and peak >= 0.975):
+            fires.append((idx, peak, consec))
+            cooldown = 12
+            consec = 0
+            peak = 0.0
+    return fires
+
+
 def evaluate_all_unseen(model, emb_extractor: OWWEmbedder, edge_data: dict, val_feats: np.ndarray, dev):
     model.eval()
     # 1. Measure false positives across the ENTIRE 10.7 HOURS (481,345 frames) of unseen AudioSet/Speech/Music!
@@ -534,10 +715,9 @@ def evaluate_all_unseen(model, emb_extractor: OWWEmbedder, edge_data: dict, val_
             probs_all[s:e] = torch.sigmoid(logits).cpu().numpy()
 
     hours = (len(val_feats) * 0.080) / 3600.0
-    # Count cooldown-deduped events (both single-frame spikes and >=2-consecutive-frame confirmed activations!)
-    for consec_req in (1, 2, 3):
+    for consec_req in (2, 3):
         print(f"  -- Min consecutive frames = {consec_req} --")
-        for th in [0.50, 0.70, 0.80, 0.85, 0.90]:
+        for th in [0.75, 0.84, 0.88, 0.92]:
             events = 0
             last_ev = -999
             streak = 0
@@ -550,6 +730,105 @@ def evaluate_all_unseen(model, emb_extractor: OWWEmbedder, edge_data: dict, val_
                     events += 1
                     last_ev = idx
             print(f"    @ thresh={th:.2f} -> {events:3d} events / {hours:.1f}h ({events/hours:.2f} FP/hr)")
+    for th in [0.84, 0.86, 0.88]:
+        rust_ev = len(sim_rust_probs(probs_all, th))
+        print(f"  [Rust exact rule @ thresh={th:.2f}] -> {rust_ev:3d} events / {hours:.1f}h ({rust_ev/hours:.2f} FP/hr)")
+
+    # 1b. Strictly UNSEEN Held-Out Gourav Real-Voice & Continuous-Stream Benchmark!
+    if GOURAV_MANIFEST.exists():
+        print("\n=== Gourav Real Voice Benchmark (Held-Out UNSEEN vs Full Continuous Stream) ===")
+        manifest = json.loads(GOURAV_MANIFEST.read_text(encoding="utf-8"))
+        wav_p = Path(manifest["wav_path"])
+        wav, sr_w = sf.read(wav_p, dtype="float32")
+        if sr_w != SR:
+            wav = resample_to_16k(wav, sr_w)
+        segs = manifest["segs"]
+        held_pos = manifest["heldout_pos_ids"]
+        held_neg = manifest["heldout_neg_ids"]
+        train_pos_set = set(manifest["train_pos_ids"])
+        held_pos_set = set(held_pos)
+        pos_set = set(manifest["pos_ids"])
+        room_bg = wav[int(174.5 * SR) : int(182.5 * SR)]
+
+        for tag, stream_wav in [
+            ("full_stream_hpf2x", apply_rust_hpf_2x(wav)),
+            ("full_stream_raw", wav),
+            ("full_stream_quiet_0.15x", apply_rust_hpf_2x(wav) * 0.15),
+        ]:
+            embs_s = emb_extractor.wav_f32_to_embs(stream_wav, pre_pad=16000, post_pad=16000)
+            wins_s = np.stack([embs_s[i : i + 16] for i in range(len(embs_s) - 16 + 1)]).astype(np.float32)
+            with torch.no_grad():
+                probs_s = torch.sigmoid(model(torch.from_numpy(wins_s).to(dev))).cpu().numpy()
+            fires = sim_rust_probs(probs_s, 0.88)
+            fire_times = [((idx + 15) * 1280 + 12160 - 16000) / SR for idx, _, _ in fires]
+
+            tp_held, tp_tr, fp_non = 0, 0, 0
+            missed_held = []
+            for si in held_pos:
+                t0, t1 = segs[si][0] / SR - 0.1, segs[si][1] / SR + 0.45
+                if any(t0 <= ft <= t1 for ft in fire_times):
+                    tp_held += 1
+                else:
+                    i0 = max(0, int((segs[si][0] + 16000 - 12160) / 1280) - 16)
+                    i1 = min(len(probs_s), int((segs[si][1] + 4000 + 16000 - 12160) / 1280) - 14)
+                    sp = probs_s[i0 : max(i0 + 1, i1)]
+                    missed_held.append((si, float(sp.max()) if len(sp) else 0.0))
+            for si in train_pos_set:
+                t0, t1 = segs[si][0] / SR - 0.1, segs[si][1] / SR + 0.45
+                if any(t0 <= ft <= t1 for ft in fire_times):
+                    tp_tr += 1
+            for ft in fire_times:
+                if not any(segs[si][0] / SR - 0.1 <= ft <= segs[si][1] / SR + 0.45 for si in pos_set):
+                    fp_non += 1
+            print(
+                f"  [{tag:24s}] UNSEEN_POS={tp_held}/{len(held_pos)} ({100*tp_held/len(held_pos):.1f}%) | "
+                f"TRAIN_POS={tp_tr}/{len(train_pos_set)} | NON_WAKE_FP={fp_non}"
+            )
+            for si, pk in missed_held:
+                print(f"    -> UNSEEN miss seg {si:02d} [{segs[si][0]/SR:.2f}-{segs[si][1]/SR:.2f}]: pk={pk:.3f}")
+
+        # Test all 4 sub-chunk phases + real room noise + trailing unseen command on UNSEEN takes!
+        room_long = np.tile(room_bg, 3)  # >24s safe for >=28000 sample (1.75s) lead
+        phase_hits = 0
+        cont_hits = 0
+        neg_hits = 0
+        for hi_idx, si in enumerate(held_pos):
+            clip = apply_rust_hpf_2x(tighten_real_clip(wav[segs[si][0] : segs[si][1]]))
+            ok_4 = True
+            for sh in (0, 320, 640, 960):
+                test_w = np.concatenate([room_long[: 28000 + sh] * 0.6, clip, room_long[:20000] * 0.6])
+                em = emb_extractor.wav_f32_to_embs(test_w, pre_pad=0, post_pad=0)
+                wi = np.stack([em[k : k + 16] for k in range(len(em) - 16 + 1)]).astype(np.float32)
+                with torch.no_grad():
+                    pr = torch.sigmoid(model(torch.from_numpy(wi).to(dev))).cpu().numpy()
+                if not sim_rust_probs(pr, 0.88):
+                    ok_4 = False
+            if ok_4:
+                phase_hits += 1
+            # Zero-pause trailing command test
+            cmd_si = held_neg[hi_idx % len(held_neg)]
+            cmd_w = apply_rust_hpf_2x(wav[segs[cmd_si][0] + 1280 : segs[cmd_si][1] - 1280])
+            comp = np.concatenate([room_long[:28000] * 0.5, clip, np.zeros(800, dtype=np.float32), cmd_w[:28000], room_long[:16000] * 0.5])
+            em_c = emb_extractor.wav_f32_to_embs(comp, pre_pad=0, post_pad=0)
+            wi_c = np.stack([em_c[k : k + 16] for k in range(len(em_c) - 16 + 1)]).astype(np.float32)
+            with torch.no_grad():
+                pr_c = torch.sigmoid(model(torch.from_numpy(wi_c).to(dev))).cpu().numpy()
+            if sim_rust_probs(pr_c, 0.88):
+                cont_hits += 1
+        for ni in held_neg:
+            nw = apply_rust_hpf_2x(wav[segs[ni][0] + 1280 : segs[ni][1] - 1280])
+            if len(nw) < 3200:
+                continue
+            em_n = emb_extractor.wav_f32_to_embs(nw, pre_pad=28000, post_pad=22000)
+            wi_n = np.stack([em_n[k : k + 16] for k in range(len(em_n) - 16 + 1)]).astype(np.float32)
+            with torch.no_grad():
+                pr_n = torch.sigmoid(model(torch.from_numpy(wi_n).to(dev))).cpu().numpy()
+            if sim_rust_probs(pr_n, 0.88):
+                neg_hits += 1
+        print(
+            f"  [UNSEEN stress] all-4-phases+room_bg={phase_hits}/{len(held_pos)} | "
+            f"zero-pause trailing command={cont_hits}/{len(held_pos)} | heldout_neg_FP={neg_hits}/{len(held_neg)}"
+        )
 
     # 2. Check UNSEEN voices across held-out Edge-TTS, Kokoro bm_lewis, SAPI Hazel, SAPI Zira, Piper!
     print("\n=== Unseen Held-Out Voices & Adversarial Failure Log Phrases ===")
@@ -740,6 +1019,7 @@ def main():
     edge_data = asyncio.run(build_edge_tts_cache())
     emb_extractor = OWWEmbedder(SCRATCH_OWW / "melspectrogram.onnx", SCRATCH_OWW / "embedding_model.onnx")
     feats = build_training_embeddings(emb_extractor, edge_data)
+    gourav = build_gourav_voice_embeddings(emb_extractor)
     extra_bare = build_extra_bare_phonetic_negatives(emb_extractor)
 
     pos_tr = feats["pos"].astype(np.float32)
@@ -747,26 +1027,39 @@ def main():
     acav = np.load(SCRATCH_OWW / "acav_100k_f16.npy", mmap_mode="r")
     val_feats = np.load(SCRATCH_OWW / "validation_set_features.npy", mmap_mode="r")
 
-    print(f"Training on pos={pos_tr.shape}, adv_neg={adv_tr.shape}, ACAV100M_real={acav.shape}")
+    has_gourav = gourav is not None and len(gourav["real_pos"]) > 0
+    if has_gourav:
+        rpos_tr = gourav["real_pos"].astype(np.float32)
+        rneg_tr = gourav["real_neg"].astype(np.float32)
+        print(
+            f"Training on syn_pos={pos_tr.shape}, real_pos={rpos_tr.shape}, "
+            f"adv_neg={adv_tr.shape}, real_neg={rneg_tr.shape}, ACAV100M_real={acav.shape}"
+        )
+    else:
+        print(f"Training on pos={pos_tr.shape}, adv_neg={adv_tr.shape}, ACAV100M_real={acav.shape}")
+
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Keep ACAV in RAM or load cleanly in float16 (~307 MB fits trivially on 16GB RAM + GPU!)
     acav_mem = np.array(acav, dtype=np.float16)
     pos_t = torch.from_numpy(pos_tr).to(dev)
     adv_t = torch.from_numpy(adv_tr).to(dev)
     acav_t = torch.from_numpy(acav_mem)
+    if has_gourav:
+        rpos_t = torch.from_numpy(rpos_tr).to(dev)
+        rneg_t = torch.from_numpy(rneg_tr).to(dev)
 
-    model = HeyMimirOWWHead(hidden=128, dropout=0.35).to(dev)
-    opt = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=1e-3)
-    epochs = 26
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=5e-5)
+    model = HeyMimirOWWHead(hidden=192, dropout=0.45).to(dev)
+    opt = torch.optim.AdamW(model.parameters(), lr=1.0e-3, weight_decay=2.5e-2)
+    epochs = 28
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=4e-5)
 
     hard_acav_idx = np.empty(0, dtype=np.int64)
     hard_adv_idx = np.empty(0, dtype=np.int64)
+    hard_rneg_idx = np.empty(0, dtype=np.int64)
     rng = np.random.default_rng(42)
 
     for ep in range(1, epochs + 1):
-        if ep in (6, 12, 18, 22):
+        if ep in (6, 11, 16, 21, 25):
             model.eval()
             with torch.no_grad():
                 scores = []
@@ -774,45 +1067,81 @@ def main():
                     xb = acav_t[s : s + 4096].float().to(dev)
                     scores.append(torch.sigmoid(model(xb)).cpu())
                 sc = torch.cat(scores).numpy()
-                hard_acav_idx = np.where(sc > 0.05)[0]
+                hard_acav_idx = np.where(sc > 0.02)[0]
                 if len(hard_acav_idx) > 25000:
                     hard_acav_idx = hard_acav_idx[np.argsort(sc[hard_acav_idx])[-25000:]]
 
                 adv_sc = torch.sigmoid(model(adv_t)).cpu().numpy()
-                hard_adv_idx = np.where(adv_sc > 0.08)[0]
-                print(f"  [Hard-Neg Mining @ ep {ep}] ACAV>0.05: {len(hard_acav_idx)} | Adv>0.08: {len(hard_adv_idx)}")
+                hard_adv_idx = np.where(adv_sc > 0.04)[0]
+                if has_gourav:
+                    rn_sc = torch.sigmoid(model(rneg_t)).cpu().numpy()
+                    hard_rneg_idx = np.where(rn_sc > 0.04)[0]
+                    print(
+                        f"  [Hard-Neg Mining @ ep {ep}] ACAV>0.02: {len(hard_acav_idx)} | "
+                        f"Adv>0.04: {len(hard_adv_idx)} | RealNeg>0.04: {len(hard_rneg_idx)}"
+                    )
+                else:
+                    print(f"  [Hard-Neg Mining @ ep {ep}] ACAV>0.02: {len(hard_acav_idx)} | Adv>0.04: {len(hard_adv_idx)}")
 
         model.train()
         n_steps = 150
         tot_loss = 0.0
         for _ in range(n_steps):
-            pi = rng.integers(0, len(pos_t), size=96)
-            ni = rng.integers(0, len(adv_t), size=144)
-            ai = rng.integers(0, len(acav_t), size=160)
-            parts_x = [pos_t[pi], adv_t[ni], acav_t[ai].float().to(dev)]
-            parts_y = [
-                torch.full((96,), 0.985, device=dev),
-                torch.full((144,), 0.01, device=dev),
-                torch.full((160,), 0.005, device=dev),
-            ]
-            parts_w = [
-                torch.ones(96, device=dev),
-                torch.full((144,), 2.0, device=dev),
-                torch.full((160,), 1.5, device=dev),
-            ]
+            if has_gourav:
+                pi = rng.integers(0, len(pos_t), size=72)
+                rpi = rng.integers(0, len(rpos_t), size=20)
+                ni = rng.integers(0, len(adv_t), size=144)
+                rni = rng.integers(0, len(rneg_t), size=48)
+                ai = rng.integers(0, len(acav_t), size=224)
+                ax = acav_t[ai].float().to(dev)
+                parts_x = [pos_t[pi], rpos_t[rpi], adv_t[ni], rneg_t[rni], ax]
+                parts_y = [
+                    torch.full((72,), 0.955, device=dev),
+                    torch.full((20,), 0.945, device=dev),
+                    torch.full((144,), 0.005, device=dev),
+                    torch.full((48,), 0.004, device=dev),
+                    torch.full((224,), 0.002, device=dev),
+                ]
+                parts_w = [
+                    torch.ones(72, device=dev),
+                    torch.full((20,), 0.80, device=dev),
+                    torch.full((144,), 2.4, device=dev),
+                    torch.full((48,), 2.6, device=dev),
+                    torch.full((224,), 3.2, device=dev),
+                ]
+            else:
+                pi = rng.integers(0, len(pos_t), size=96)
+                ni = rng.integers(0, len(adv_t), size=144)
+                ai = rng.integers(0, len(acav_t), size=160)
+                parts_x = [pos_t[pi], adv_t[ni], acav_t[ai].float().to(dev)]
+                parts_y = [
+                    torch.full((96,), 0.965, device=dev),
+                    torch.full((144,), 0.008, device=dev),
+                    torch.full((160,), 0.004, device=dev),
+                ]
+                parts_w = [
+                    torch.ones(96, device=dev),
+                    torch.full((144,), 2.0, device=dev),
+                    torch.full((160,), 1.6, device=dev),
+                ]
             if len(hard_acav_idx) >= 32:
-                hi = rng.choice(hard_acav_idx, size=64, replace=True)
+                hi = rng.choice(hard_acav_idx, size=96, replace=True)
                 parts_x.append(acav_t[hi].float().to(dev))
-                parts_y.append(torch.full((64,), 0.005, device=dev))
-                parts_w.append(torch.full((64,), 3.0, device=dev))
+                parts_y.append(torch.full((96,), 0.002, device=dev))
+                parts_w.append(torch.full((96,), 5.5, device=dev))
             if len(hard_adv_idx) >= 16:
                 hai = rng.choice(hard_adv_idx, size=64, replace=True)
                 parts_x.append(adv_t[hai])
-                parts_y.append(torch.full((64,), 0.01, device=dev))
-                parts_w.append(torch.full((64,), 4.0, device=dev))
+                parts_y.append(torch.full((64,), 0.005, device=dev))
+                parts_w.append(torch.full((64,), 4.5, device=dev))
+            if has_gourav and len(hard_rneg_idx) >= 8:
+                hri = rng.choice(hard_rneg_idx, size=32, replace=True)
+                parts_x.append(rneg_t[hri])
+                parts_y.append(torch.full((32,), 0.004, device=dev))
+                parts_w.append(torch.full((32,), 4.5, device=dev))
 
             xb = torch.cat(parts_x, dim=0)
-            xb = xb + torch.randn_like(xb) * 0.45
+            xb = xb + torch.randn_like(xb) * 0.20
             yb = torch.cat(parts_y, dim=0)
             wb = torch.cat(parts_w, dim=0)
 
@@ -823,7 +1152,7 @@ def main():
             opt.step()
             tot_loss += float(loss.item())
         sched.step()
-        if ep in (1, 7, 14, 21, 26):
+        if ep in (1, 7, 14, 21, 28):
             print(f"Epoch {ep:2d}/{epochs} | train_loss={tot_loss / n_steps:.4f}")
 
     evaluate_all_unseen(model, emb_extractor, edge_data, val_feats, dev)
