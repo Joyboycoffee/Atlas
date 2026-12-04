@@ -90,7 +90,20 @@ pub fn build_gemini_done_chime() -> Vec<f32> {
 }
 
 pub fn build_soft_pip() -> Vec<f32> {
-    build_gemini_listen_chime()
+    // Keep standby ready-chime under 150ms (< 3 x 80ms speech chunks) so speaker bleed never falsely trips command VAD as "Oh"
+    let sr = 44100usize;
+    let total = (sr as f32 * 0.145) as usize;
+    let mut pcm = vec![0.0f32; total];
+    add_crystal_note(&mut pcm, sr, 0.000, 587.33, 0.30, 0.060);
+    add_crystal_note(&mut pcm, sr, 0.048, 880.00, 0.34, 0.090);
+    let peak = pcm.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    if peak > 1e-4 {
+        let s = 0.30 / peak;
+        for x in &mut pcm {
+            *x *= s;
+        }
+    }
+    pcm
 }
 
 pub fn build_chime_samples(f1: f32, f2: f32) -> Vec<f32> {
