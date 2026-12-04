@@ -2385,4 +2385,23 @@ mod tests {
         assert!(!toggle_tray_mute_state(&st));
         assert!(!st.muted.load(Ordering::Relaxed));
     }
+
+    #[test]
+    fn test_mimir_sarcastic_persona() {
+        let base = PathBuf::from(r"C:\Users\Gourav\Documents\GitHub\Mimir");
+        let env = load_env(&base.join(".env"));
+        let ha = HaClient::new(String::new(), String::new());
+        let mut brain = MimirBrain::new(env["GROQ_API_KEY"].clone(), ha);
+
+        let r_beer = brain.ask("Beer please.").expect("beer banter failed");
+        println!("Persona [Beer please] ({}): {}", brain.last_backend, r_beer);
+        let bl = r_beer.to_ascii_lowercase();
+        assert!(!bl.contains("cannot procure") && !bl.contains("unable to procure") && !bl.contains("as an ai"),
+            "Too robotic on meme prompt: {}", r_beer);
+        assert!(!r_beer.contains('*') && !r_beer.contains("<think>"), "Formatting leak: {}", r_beer);
+
+        let r_roast = brain.ask("Why am I still single while watching couples on Instagram reels?").expect("roast failed");
+        println!("Persona [Reels/Single] ({}): {}", brain.last_backend, r_roast);
+        assert!(!r_roast.is_empty() && !r_roast.contains('*'));
+    }
 }
