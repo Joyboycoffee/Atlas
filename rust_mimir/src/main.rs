@@ -17,11 +17,12 @@ mod timer;
 mod vosk;
 
 use audio::{
-    build_chime_samples, build_soft_pip, drain_mic, floats_to_wav16k, is_self_echo,
-    open_wasapi_16k, play_f32_wasapi, play_f32_wasapi_async, record_command_raw,
+    build_done_detection_chime, build_soft_pip, build_wake_detected_chime, drain_mic,
+    floats_to_wav16k, is_self_echo, open_wasapi_16k, play_f32_wasapi, play_f32_wasapi_async,
+    play_f32_wasapi_handle, record_command_raw, record_command_raw_guarded,
     record_command_raw_opts, speak_mimir, trim_trailing_silence_for_stt, SoftMicAgc,
 };
-use brain::{groq_stt, strip_wake_prefix, MimirBrain};
+use brain::{detect_goodnight_intent, groq_stt, strip_wake_prefix, MimirBrain};
 use ha::HaClient;
 use kws::NeuralWakeSpotter;
 use pc::{execute_pc_action, get_telemetry_snapshot};
@@ -584,8 +585,8 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
         .with_profile(profile_mem.clone());
     let ha_stop = shared.clone();
     brain.ha.start_background_refresh(move || ha_stop.stop.load(Ordering::Relaxed));
-    let wake_chime = build_chime_samples(587.33, 880.00);
-    let done_chime = build_chime_samples(659.25, 440.00);
+    let wake_chime = build_wake_detected_chime();
+    let done_chime = build_done_detection_chime();
     let soft_pip = build_soft_pip();
     let mut agc = SoftMicAgc::new();
 
@@ -710,7 +711,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                 std::thread::spawn(move || {
                     let _ = nectar::notify_phone(&phone_title);
                 });
-                let _ = play_f32_wasapi(&wake_chime, 44100);
+                let _ = play_f32_wasapi(&wake_chime, 24000);
                 let _ = play_f32_wasapi(&soft_pip, 44100);
                 let msg = if timer.is_reminder {
                     format!("Reminder: {}. Would you like me to dismiss it or add more time?", timer.label)
@@ -761,7 +762,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         let _ = nectar::notify_phone(&t_push);
                     });
                 }
-                let _ = play_f32_wasapi(&wake_chime, 44100);
+                let _ = play_f32_wasapi(&wake_chime, 24000);
                 update_status("speaking");
                 let _ = speak_mimir(
                     voice_port,
@@ -806,6 +807,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     3,
                     Some(&shared.advanced_mode),
                 ) {
+                    let mut done_handle = Some(play_f32_wasapi_handle(done_chime.clone(), 24000));
                     let cap_dt = t_cap.elapsed().as_secs_f32();
                     let stt_audio = trim_trailing_silence_for_stt(&samples);
                     let wav_secs = stt_audio.len() as f32 / 16000.0;
@@ -822,12 +824,18 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         Ok(text) => {
                             let stt_dt = t0.elapsed().as_secs_f32();
                             if text.trim().len() <= 1 {
+                                if let Some(h) = done_handle.take() {
+                                    let _ = h.join();
+                                }
                                 continue;
                             }
                             if last_tts_end.elapsed() < Duration::from_secs(4)
                                 && is_self_echo(&text, &last_tts_reply)
                             {
                                 log_line(base, &format!("Self-echo suppressed ({:.2}s STT): {}", stt_dt, nectar::scrub_sensitive_for_cloud(&text)));
+                                if let Some(h) = done_handle.take() {
+                                    let _ = h.join();
+                                }
                                 drain_mic(&mic.rx, Duration::from_millis(120));
                                 continue;
                             }
@@ -852,8 +860,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     }
                                     if brain.pending_silent_tts {
                                         brain.pending_silent_tts = false;
-                                        play_f32_wasapi_async(soft_pip.clone(), 44100);
+                                        if let Some(h) = done_handle.take() {
+                                            let _ = h.join();
+                                        }
                                     } else {
+                                        if let Some(h) = done_handle.take() {
+                                            let _ = h.join();
+                                        }
                                         update_status("speaking");
                                         if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
                                             log_line(base, &format!("TTS error: {}", e));
@@ -898,6 +911,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                 }
                                 Err(e) => {
                                     log_line(base, &format!("AI error: {}", e));
+                                    if let Some(h) = done_handle.take() {
+                                        let _ = h.join();
+                                    }
                                     let _ = speak_mimir(voice_port, &piper_exe, &ryan_onnx, "Sorry, I had a hiccup processing that.");
                                     drain_mic(&mic.rx, Duration::from_millis(480));
                                 }
@@ -1014,9 +1030,12 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
             }
 
             update_status("listening command");
-            if wake_hit.is_some() {
-                play_f32_wasapi_async(soft_pip.clone(), 44100);
-            }
+            let echo_guard = if wake_hit.is_some() {
+                play_f32_wasapi_async(wake_chime.clone(), 24000);
+                9
+            } else {
+                0
+            };
             let t_cap = Instant::now();
             let samples_opt = if wake_hit.as_ref().map_or(false, |h| h.has_trailing_speech) {
                 let mut combined: Vec<f32> = pre_buf
@@ -1024,7 +1043,7 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     .flat_map(|(c, _)| c.iter().copied())
                     .collect();
                 // User is still speaking continuously: wait full 2.00s silence after they stop speaking
-                if let Some(tail) = record_command_raw_opts(&mic.rx, &mut agc, 2, 2, None) {
+                if let Some(tail) = record_command_raw_guarded(&mic.rx, &mut agc, 2, 2, None, echo_guard) {
                     if tail.len() >= 1280 {
                         combined.extend_from_slice(&tail);
                     }
@@ -1035,11 +1054,14 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     None
                 }
             } else {
-                // Non-blocking crisp pip + 2.00s initial silence window / 2.00s post-speech silence
-                record_command_raw(&mic.rx, &mut agc)
+                // Allow full 0.66s detected tune + ~2.3s wait window while echo guard stops chime bleed -> 'Oh'
+                let wait_secs = if wake_hit.is_some() { 3 } else { 2 };
+                record_command_raw_guarded(&mic.rx, &mut agc, wait_secs, 3, None, echo_guard)
             };
 
             if let Some(samples) = samples_opt {
+                // Start done_detection sound AND simultaneously begin STT -> LLM without waiting for chime!
+                let mut done_handle = Some(play_f32_wasapi_handle(done_chime.clone(), 24000));
                 let cap_dt = t_cap.elapsed().as_secs_f32();
                 let sample_len = samples.len();
                 let stt_audio = trim_trailing_silence_for_stt(&samples);
@@ -1059,7 +1081,6 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                         log_line(base, &format!("User (cap={:.2}s, audio={:.2}s, {:.2}s {}): {}", cap_dt, wav_secs, stt_dt, stt_tag, nectar::scrub_sensitive_for_cloud(&raw_text)));
                         let text = strip_wake_prefix(&raw_text);
                         if !is_non_command_after_wake(&text, sample_len) {
-                            play_f32_wasapi_async(done_chime.clone(), 44100);
                             let t1 = Instant::now();
                             match brain.ask(&text) {
                                 Ok(reply) => {
@@ -1079,8 +1100,13 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                     }
                                     if brain.pending_silent_tts {
                                         brain.pending_silent_tts = false;
-                                        play_f32_wasapi_async(soft_pip.clone(), 44100);
+                                        if let Some(h) = done_handle.take() {
+                                            let _ = h.join();
+                                        }
                                     } else {
+                                        if let Some(h) = done_handle.take() {
+                                            let _ = h.join();
+                                        }
                                         update_status("speaking");
                                         let t_tts = Instant::now();
                                         if let Err(e) = speak_mimir(voice_port, &piper_exe, &ryan_onnx, &reply) {
@@ -1203,6 +1229,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                                 }
                                 Err(e) => {
                                     log_line(base, &format!("AI error: {}", e));
+                                    if let Some(h) = done_handle.take() {
+                                        let _ = h.join();
+                                    }
                                     let _ = speak_mimir(
                                         voice_port,
                                         &piper_exe,
@@ -1224,6 +1253,9 @@ fn voice_worker(shared: Arc<SharedState>, env: HashMap<String, String>) {
                     }
                     Err(e) => {
                         log_line(base, &format!("STT error: {}", e));
+                        if let Some(h) = done_handle.take() {
+                            let _ = h.join();
+                        }
                         let _ = speak_mimir(
                             voice_port,
                             &piper_exe,
@@ -2403,5 +2435,48 @@ mod tests {
         let r_roast = brain.ask("Why am I still single while watching couples on Instagram reels?").expect("roast failed");
         println!("Persona [Reels/Single] ({}): {}", brain.last_backend, r_roast);
         assert!(!r_roast.is_empty() && !r_roast.contains('*'));
+    }
+
+    #[test]
+    fn test_goodnight_local_and_custom_chimes_echo_guard() {
+        // 1. Offline / zero-cloud local goodnight + Hey Mimid strip_wake_prefix
+        assert_eq!(strip_wake_prefix("Hey Mimid, I said goodnight."), "I said goodnight.");
+        assert!(detect_goodnight_intent("Good night."));
+        assert!(detect_goodnight_intent("I said goodnight."));
+        assert!(!detect_goodnight_intent("What does good night mean?"));
+
+        let mut isolated = MimirBrain::new("INVALID_CLOUD_KEY".into(), HaClient::new(String::new(), String::new()));
+        let g1 = isolated.ask("Good night.").expect("good night should run locally without Groq");
+        assert_eq!(isolated.last_backend, "local-goodnight");
+        assert!(isolated.pending_goodnight);
+        assert!(!g1.is_empty());
+
+        isolated.pending_goodnight = false;
+        let g2 = isolated.ask(&strip_wake_prefix("Hey Mimid, I said goodnight.")).expect("goodnight follow-up should run locally");
+        assert_eq!(isolated.last_backend, "local-goodnight");
+        assert!(isolated.pending_goodnight);
+        assert!(!g2.is_empty());
+
+        // 2. Embedded 24kHz custom MP3 chimes match decoded detected.mp3 & done detection.mp3 (~0.661s = 15,872 samples)
+        let wake_pcm = build_wake_detected_chime();
+        let done_pcm = build_done_detection_chime();
+        assert_eq!(wake_pcm.len(), 15872);
+        assert_eq!(done_pcm.len(), 15872);
+
+        // 3. Echo-guarded command capture ignores 0.66s chime bleed (<0.015 RMS in first 9 chunks)
+        let (tx_bleed, rx_bleed) = std::sync::mpsc::sync_channel(64);
+        let mut agc_bleed = SoftMicAgc::new();
+        agc_bleed.baseline_raw_rms = 0.0003;
+        std::thread::spawn(move || {
+            for i in 0..38 {
+                let amp = if i < 8 { 0.005f32 } else { 0.0002f32 };
+                if tx_bleed.send(vec![amp; 1280]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+        let bleed_rec = record_command_raw_guarded(&rx_bleed, &mut agc_bleed, 3, 3, None, 9);
+        assert!(bleed_rec.is_none(), "Speaker chime bleed during echo guard must not trigger command capture");
     }
 }

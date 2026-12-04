@@ -1020,7 +1020,7 @@ def export_head_and_vectors(model: HeyMimirOWWHead, emb_extractor: OWWEmbedder, 
 
 def build_extra_piper_blended_pos(emb_extractor: OWWEmbedder):
     """Synthesize diverse noisy/speed-varied local Piper blended 'Hemimir'/'Hey Mim-ir' takes."""
-    p_cache = CACHE_DIR / "piper_blend_pos_v2.pt"
+    p_cache = CACHE_DIR / "piper_blend_pos_v3.pt"
     if p_cache.exists():
         return torch.load(p_cache, weights_only=False)
     piper_exe = REPO_ROOT / "piper" / "piper" / "piper.exe"
@@ -1031,8 +1031,8 @@ def build_extra_piper_blended_pos(emb_extractor: OWWEmbedder):
     rng = random.Random(20261209)
     room_pool = load_gourav_room_pool()
     wins = []
-    for txt in ("Hemimir", "Hey Mim-ir", "Hey Mimir"):
-        for k in range(6):
+    for txt, cnt in [("Hemimir", 12), ("Hey Mim-ir", 6), ("Hey Mimir", 4)]:
+        for k in range(cnt):
             proc = subprocess.run(
                 [str(piper_exe), "--model", str(ryan_onnx), "--output-raw"],
                 input=txt.encode("utf-8"),

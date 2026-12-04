@@ -362,6 +362,7 @@ impl NeuralWakeSpotter {
             }
 
             let prob = self.head_prob();
+            let prior_prob = self.prev_prob;
             self.prev_prob = prob;
             self.peak_prob = self.peak_prob.max(prob);
 
@@ -374,10 +375,12 @@ impl NeuralWakeSpotter {
                 }
             }
 
-            // Require 3 consecutive 80ms hits >= ~0.774 with peak >= 0.86 (1.68 FP/hr over 10.7h)
-            // or 2 consecutive high-confidence hits >= 0.950 for crisp brisk utterances.
+            // Require 3 consecutive 80ms hits >= ~0.774 with peak >= 0.86,
+            // or 2 consecutive high-confidence hits (both >= 0.915, or strong peak >= 0.950).
             let confirmed_triple = self.consec_hits >= 3 && self.peak_prob >= eff_thresh;
-            let ultra_double = self.consec_hits >= 2 && prob >= 0.950 && self.peak_prob >= 0.950;
+            let ultra_double = self.consec_hits >= 2
+                && ((prob >= 0.950 && self.peak_prob >= 0.950)
+                    || (prior_prob >= 0.915 && prob >= 0.915));
             if (confirmed_triple || ultra_double) && fired.is_none() {
                 fired = Some(NeuralWakeHit {
                     tag: "HeyMimir".to_string(),

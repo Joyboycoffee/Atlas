@@ -56,6 +56,7 @@ fn add_crystal_note(
 }
 
 /// Soothing ascending Gemini-Live-style listening chime (D5 -> A5 crystalline bloom).
+#[allow(dead_code)]
 pub fn build_gemini_listen_chime() -> Vec<f32> {
     let sr = 44100usize;
     let total = (sr as f32 * 0.34) as usize;
@@ -73,6 +74,7 @@ pub fn build_gemini_listen_chime() -> Vec<f32> {
 }
 
 /// Matching calming descending chime when listening finishes (A5 -> E5 soft resolve).
+#[allow(dead_code)]
 pub fn build_gemini_done_chime() -> Vec<f32> {
     let sr = 44100usize;
     let total = (sr as f32 * 0.30) as usize;
@@ -87,6 +89,23 @@ pub fn build_gemini_done_chime() -> Vec<f32> {
         }
     }
     pcm
+}
+
+fn load_embedded_pcm_i16(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect()
+}
+
+/// Custom wake-word detected tune (`C:\Users\Gourav\Downloads\detected.mp3`, 24 kHz mono).
+pub fn build_wake_detected_chime() -> Vec<f32> {
+    load_embedded_pcm_i16(include_bytes!("../assets/wake_detected_24k.pcm"))
+}
+
+/// Custom listening-stopped tune (`C:\Users\Gourav\Downloads\done detection.mp3`, 24 kHz mono).
+pub fn build_done_detection_chime() -> Vec<f32> {
+    load_embedded_pcm_i16(include_bytes!("../assets/done_detection_24k.pcm"))
 }
 
 pub fn build_soft_pip() -> Vec<f32> {
@@ -106,6 +125,7 @@ pub fn build_soft_pip() -> Vec<f32> {
     pcm
 }
 
+#[allow(dead_code)]
 pub fn build_chime_samples(f1: f32, f2: f32) -> Vec<f32> {
     if f1 < f2 {
         build_gemini_listen_chime()
@@ -224,6 +244,13 @@ pub fn play_f32_wasapi_async(mono_pcm: Vec<f32>, src_sr: u32) {
     std::thread::spawn(move || {
         let _ = play_f32_wasapi(&mono_pcm, src_sr);
     });
+}
+
+/// Starts chime playback asynchronously and returns the JoinHandle so processing runs concurrently.
+pub fn play_f32_wasapi_handle(mono_pcm: Vec<f32>, src_sr: u32) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = play_f32_wasapi(&mono_pcm, src_sr);
+    })
 }
 
 pub fn floats_to_wav16k(samples: &[f32]) -> Vec<u8> {
@@ -676,15 +703,31 @@ pub fn record_command_raw_opts(
     min_speech_chunks: usize,
     keep_active: Option<&AtomicBool>,
 ) -> Option<Vec<f32>> {
+    record_command_raw_guarded(rx, agc, wait_secs, min_speech_chunks, keep_active, 0)
+}
+
+/// Captures user speech while guarding the initial `echo_guard_chunks` against speaker-chime acoustic bleed
+/// (preroll keeps early voice intact, while onset waits until past chime echo or strong near-field voice).
+pub fn record_command_raw_guarded(
+    rx: &mpsc::Receiver<Vec<f32>>,
+    agc: &mut SoftMicAgc,
+    wait_secs: u64,
+    min_speech_chunks: usize,
+    keep_active: Option<&AtomicBool>,
+    echo_guard_chunks: usize,
+) -> Option<Vec<f32>> {
     let mut recorded: Vec<f32> = Vec::with_capacity(16000 * 6);
     let mut speech_started = false;
     let mut speech_chunks = 0usize;
     let mut silence_chunks = 0usize;
     let mut resume_streak = 0usize;
+    let mut chunk_idx = 0usize;
     let mut noise_est = agc.baseline_raw_rms.clamp(0.00025, 0.0085);
     let mut speech_peak_rms = 0.0f32;
     let wait_deadline = Instant::now() + Duration::from_secs(wait_secs);
     let hard_deadline = Instant::now() + Duration::from_secs(wait_secs + 12);
+    let max_preroll_samples = ((echo_guard_chunks + 3) * 1280).max(3840);
+    let trim_preroll_samples = ((echo_guard_chunks + 2) * 1280).max(2560);
 
     while Instant::now() < hard_deadline {
         if !speech_started && keep_active.map_or(false, |b| !b.load(Ordering::Relaxed)) {
@@ -710,16 +753,18 @@ pub fn record_command_raw_opts(
         let continue_thresh = (noise_est * 2.05).max(voice_floor).max(0.00125);
         let thresh = if speech_started { continue_thresh } else { onset_thresh };
 
-        if !speech_started && raw_rms < onset_thresh * 1.35 {
+        if !speech_started && raw_rms < onset_thresh * 1.35 && chunk_idx >= echo_guard_chunks {
             noise_est = (0.88 * noise_est + 0.12 * raw_rms).clamp(0.00025, 0.0085);
         }
 
         let is_speech = raw_rms > thresh;
+        let allow_onset = chunk_idx >= echo_guard_chunks || raw_rms >= (noise_est * 9.0).max(0.015);
+        chunk_idx = chunk_idx.saturating_add(1);
 
-        if !speech_started && !is_speech {
-            // Rolling 240ms preroll before speech onset
-            if recorded.len() >= 3840 {
-                recorded.drain(0..recorded.len() - 2560);
+        if !speech_started && (!is_speech || !allow_onset) {
+            if recorded.len() >= max_preroll_samples {
+                let keep_from = recorded.len().saturating_sub(trim_preroll_samples);
+                recorded.drain(0..keep_from);
             }
             recorded.extend_from_slice(&raw_chunk);
             if Instant::now() >= wait_deadline {
